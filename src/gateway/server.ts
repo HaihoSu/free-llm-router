@@ -54,6 +54,54 @@ import { splitModelName, type ProviderCredential } from '../providers/types.js'
 import { settleUsage, type SubkeyContext } from './authz.js'
 import type { LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO } from '../pool/AccountPoolDO.js'
+import type { UsageRecord } from '../store/usage.js'
+
+/**
+ * **流空闲超时**：上游多久没有送出任何字节就判定为挂住。
+ *
+ * ## 🔴 为什么必须有（稳定性缺口，2026-11-28）
+ *
+ * 两处读取循环都是裸的 `await reader.read()` —— **没有任何超时**。
+ * 若上游接受了连接却再也不送数据（网关侧排队、节点卡死、连接半开），
+ * 这个 await 会**永远挂着**：
+ *
+ * - Workers 的整体墙钟没有硬上限（客户端连着就行），所以不会自动断；
+ * - 客户端会一直「转圈」，而**我们的日志里什么都没发生**；
+ * - 该账号也不会被换掉（`reader.read()` 不抛错 ⇒ 不进 catch ⇒ 不记账）。
+ *
+ * ⚠️ 这与「上游很慢但确实在输出」是**两回事**，不能共用一个总超时：
+ * 长回答可以合法地跑几分钟，但**连续 120 秒一个字节都没有**只可能是挂住。
+ * 故这里用「空闲」而不是「总时长」。
+ *
+ * 取值 120s：比任何一家的单请求超时（15–30s）都宽松得多，不会误伤
+ * 「思考很久才出第一个字」的模型（推理型首字可达 60s+）。
+ */
+export const STREAM_IDLE_TIMEOUT_MS = 120_000
+
+/**
+ * 读一次流，但**带空闲超时**。
+ *
+ * @throws 超时时抛 `Error`（消息含「空闲超时」），由调用方的 catch 按
+ *         「上游失败」处置 —— 与真正的网络中断走同一条路，从而能记账、能换号。
+ */
+export async function readWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleMs: number = STREAM_IDLE_TIMEOUT_MS,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  // ⚠️ 用 Promise.race 而不是 `AbortSignal`：`reader.read()` **不接受** signal，
+  // 取消 reader 会连带毁掉整个流（而这里只想**判定超时**、由上层决定怎么收尾）。
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`上游流空闲超时：${Math.round(idleMs / 1000)} 秒内没有任何数据（连接疑似卡死）`))
+    }, idleMs)
+  })
+  try {
+    return await Promise.race([reader.read(), timeout])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 
 /** 单次请求最多换号次数（Go 侧 `MaxRotate` 默认 3）。 */
 export const MAX_ROTATE = 3
@@ -356,6 +404,83 @@ export interface GatewayResult {
 }
 
 /**
+ * 记录一次**失败**的请求用量。
+ *
+ * ## 🔴 为什么必须有（黑盒排查实测，2026-11-27）
+ *
+ * 之前**全部 4 处** `recordUsage` 调用都硬编码 `ok: true`，而最终失败出口
+ * 什么都不记。而 `store/usage.ts` 的 `addDim` **早已备好**
+ * `if (!r.ok) d.failed += 1` 这个分支 —— 代码写全了，却**没有任何调用方传
+ * `ok: false`**。
+ *
+ * ⇒ 面板的「失败数 / 失败率 / 红色趋势柱」**永远是 0**，是死数据：
+ *   用户看到的是「零失败」，而请求一直在失败。这与本项目一直警告的
+ *   「静默失败」是同一个形态。
+ *
+ * ⚠️ 只在**真的打过上游并失败**时记（`tried.length > 0`）：
+ *   「没有可用账号」不是一次失败请求，记进去会让失败率虚高。
+ */
+function recordFailedRequest(
+  // ⚠️ 用**结构化**类型：调用方给的是 `DurableObjectStub<AccountPoolDO>`
+  //（通过 `env.ACCOUNT_POOL.get()` 拿到），不是 DO 实例本身。
+  // 写 `AccountPoolDO` 会类型报错 —— 而 stub 上确实实现了 `recordUsage`。
+  pool: Pick<AccountPoolDO, 'recordUsage' | 'appendLog'>,
+  ctx: ExecutionContext | undefined,
+  model: string,
+  tried: readonly string[],
+  at: number,
+  errorKind?: string,
+): void {
+  if (tried.length === 0) return
+  const record: UsageRecord = {
+    at,
+    // 记**首个**尝试的账号：这次失败确实由它触发，且明细里能看到是哪类错误。
+    uid: tried[0] ?? '',
+    model,
+    input: 0,
+    output: 0,
+    ok: false,
+    ...(errorKind === undefined ? {} : { errorKind }),
+    ms: 0,
+  }
+  const task = pool.recordUsage(record).catch((error: unknown) => {
+    console.error('[usage] 记录失败用量失败：', error instanceof Error ? error.message : String(error))
+  })
+
+  // ## ⚠️ 同时写一条日志（修复「/admin/logs 恒为空」）
+  //
+  // `appendLog` / `readLogs` / `clearLogs` 与面板的日志视图**早就做好**了，
+  // 但**全仓库没有任何调用方** ⇒ 面板的日志页永远空白，用户看到一个
+  // 「看起来坏了」的界面。
+  //
+  // ⇒ 把失败请求接在这里：日志里能看到「哪个模型、哪个账号、为什么失败」，
+  //   正是排查时最需要的信息。上限 200 条由 `appendLog` 自己控制。
+  //
+  // ⚠️ 日志与用量**分开写**：日志是尽力而为的辅助信息，
+  //   它的失败不该让用量记账一起失败。
+  const logTask = pool
+    .appendLog({
+      at,
+      type: 'request_failed',
+      uid: tried[0] ?? '',
+      tried: tried.slice(),
+      model,
+      ...(errorKind === undefined ? {} : { kind: errorKind }),
+    })
+    .catch((error: unknown) => {
+      console.error('[log] 写入失败日志失败：', error instanceof Error ? error.message : String(error))
+    })
+
+  if (ctx !== undefined) {
+    ctx.waitUntil(task)
+    ctx.waitUntil(logTask)
+  } else {
+    void task
+    void logTask
+  }
+}
+
+/**
  * 处理 `/v1/chat/completions`：**选号 → 转发 → 记账 → 失败换号**。
  */
 export async function handleChatCompletions(
@@ -387,14 +512,79 @@ export async function handleChatCompletions(
   if (!parsedBody.ok) return { response: parsedBody.response }
   const rawBody: unknown = parsedBody.value
 
+  // ## 🔴 请求体形状必须在本地校验，不能带着错误打上游
+  //
+  // 这两个缺陷都是实测出来的（2026-11-27 黑盒排查）：
+  //
+  // ① **`rawBody` 为 `null` 时直接 500**：下面 `(rawBody as Record).model`
+  //    对 `null` 解引用抛 `Cannot read properties of null`，异常穿透到边界
+  //    ⇒ 500 并泄漏 JS 异常文案。而同一项目的 `/v1/responses`、`/v1/messages`
+  //    收到 `null` 都正确返回 400 —— 只有 chat 路径炸，是漏了校验。
+  //
+  // ② **`model` 缺失时被静默放行**：`rawModel` 为空串 ⇒ `splitModelName('')`
+  //    回落到默认供应商，把**空模型名**发给上游，返回 `200 + "model":""`
+  //    —— 请求实际打到了默认供应商、用量也记到它身上，而客户端以为只是
+  //    「没传 model」而已。OpenAI/Anthropic 规范里 `model` **必填**。
+  //
+  // ⇒ 统一在这里拒掉：客户端自己的参数错，**不该**消耗上游配额、
+  //    也不该给账号记账（否则又回到「客户端拼错模型名 ⇒ 熔断健康账号」）。
+  if (rawBody === null || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return {
+      response: jsonError(400, '请求体必须是 JSON 对象（如 {"model":"...","messages":[...]}）', 'invalid_request_error'),
+    }
+  }
+  const rawBodyRecord = rawBody as Record<string, unknown>
+  const rawModelValue = rawBodyRecord.model
+  if (typeof rawModelValue !== 'string' || rawModelValue.trim() === '') {
+    return {
+      response: jsonError(400, '缺少必填字段 `model`（例如 {"model":"provider/name","messages":[...]}）', 'invalid_request_error'),
+    }
+  }
+
+  // ## ⚠️ `messages` 与 `max_tokens` 同样要在本地校验（黑盒排查实测）
+  //
+  // 原实现把这两类客户端参数错**原样打上游**，于是：
+  //   · `messages` 空数组 / 缺失 / 传字符串 / 传 `null` ⇒ 上游 400，网关回 502；
+  //   · `max_tokens: -5` 或 `"abc"` ⇒ 同样 502。
+  //
+  // ⚠️ 后果不只是「状态码不对」：这类错误会**被记到账号头上**（见上方注释），
+  //   客户端反复拼错 ⇒ 健康账号被连续惩罚。客户端自己的参数错，
+  //   **不该消耗上游配额、也不该记账**。
+  //
+  // ⚠️ 判据要**足够保守**：只拒「必然非法」的形态。`messages` 缺失时
+  //   上游各家行为不同，有些家可能默认补一条；因此只拒
+  //   「明确传了但不是合法数组」与「是数组但为空」这两种必然非法的情况。
+  const messagesValue = rawBodyRecord.messages
+  if (messagesValue !== undefined) {
+    if (!Array.isArray(messagesValue)) {
+      return {
+        response: jsonError(400, '`messages` 必须是数组（如 [{"role":"user","content":"你好"}]）', 'invalid_request_error'),
+      }
+    }
+    if (messagesValue.length === 0) {
+      return {
+        response: jsonError(400, '`messages` 不能为空数组', 'invalid_request_error'),
+      }
+    }
+  }
+  // `max_tokens`：OpenAI 规范要求正整数；传了但非法 ⇒ 本地拒。
+  // ⚠️ **不因为没传就拒绝** —— 各家行为不同，交给上游决定更稳。
+  const maxTokensValue = rawBodyRecord.max_tokens
+  if (maxTokensValue !== undefined && maxTokensValue !== null) {
+    if (typeof maxTokensValue === 'number' ? maxTokensValue <= 0 : typeof maxTokensValue !== 'number') {
+      return {
+        response: jsonError(400, '`max_tokens` 必须是正整数', 'invalid_request_error'),
+      }
+    }
+  }
+
   // 会话粘性 key（空串 = 无法判定会话，此时不做粘性）。
   // ⚠️ 在这里算一次、两条路径共用 —— 不各算一份（会分叉）。
   const sessionKey = await deriveSessionKey(rawBody)
 
-  const rawModel =
-    typeof (rawBody as Record<string, unknown>).model === 'string'
-      ? ((rawBody as Record<string, unknown>).model as string)
-      : ''
+  // ⚠️ 上面已校验过：`model` 必为非空字符串，这里不再做判空兜底。
+  // 若这里再写 `?? ''`，就等于把校验悄悄绕开，回到缺陷形态。
+  const rawModel = rawModelValue
 
   // ── 聚合 provider 分支 ──
   //
@@ -685,11 +875,28 @@ export async function handleChatCompletions(
         // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
         //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
         clientGone: () => request.signal.aborted,
+        // ⚠️ 「上游拒了但定位不到错误帧」也要记一笔失败（**不罚号**）——
+        // 否则这条最常走的失败路径在用量面板里完全不可见。
+        onUnattributableFailure: () => {
+          recordFailedRequest(pool, ctx, model, tried, Date.now(), 'upstream_empty_response')
+        },
         onFirstChunk: () => {
           // 首帧到达即算成功（清熔断/降权）
           const okTask = pool.noteSuccess(candidate.uid, Date.now()).catch(() => {})
           if (ctx !== undefined) ctx.waitUntil(okTask)
           else void okTask
+          // ## 🔴 主成功路径**必须**绑定会话（真实缺陷，2026-11-27）
+          //
+          // `bindSession` 此前只出现在两个「续期重试」分支里，正常请求
+          //（不发生 401 重试）永远走不到 ⇒ `getSession` 恒空
+          // ⇒「同一会话优先落同一账号」从未生效，上游 prompt cache 收益为 0。
+          //
+          // ⚠️ 这处（buddy/workbuddy 专用路径）与下方 provider 路径**两条**都要绑 ——
+          // 我第一版只补了 provider 那条，又被自己的测试抓了出来
+          //（断言锚点命中的正是这条）。
+          if (sessionKey !== '' && ctx !== undefined) {
+            ctx.waitUntil(pool.bindSession(sessionKey, candidate.uid, Date.now()).catch(() => {}))
+          }
         },
         onFinish: (usage) => {
           // 记账用量（面板的「用量」视图靠它）
@@ -746,9 +953,15 @@ export async function handleChatCompletions(
 
   // 所有轮转都失败
   //
-  // ⚠️ 失败**必须留痕**：在这之前，客户端的报错只有它自己看得到，面板「日志」
-  // 页永远是「暂无日志」—— 用户问「去哪看报错」时无处可查（本项目实测踩过）。
-  // 只记失败，不记成功：日志环只有 200 条，成功请求会把它们冲掉。
+  // ⚠️ **两件事都要做，且是两件不同的事**（合并上游时曾在此处冲突，别二选一）：
+  //   ① `recordFailedRequest` —— 记**用量**（面板的失败数 / 失败率），
+  //      不记的话那两列恒为 0，用户看到「零失败」而请求一直在失败；
+  //   ② `appendLog` —— 记**文本日志**（面板「日志」页），
+  //      在这之前客户端的报错只有它自己看得到，用户问「去哪看报错」时无处可查。
+  // 前者是聚合计数，后者是 200 条环形明细，互不替代。
+  recordFailedRequest(pool, ctx, model, tried, Date.now(), lastError?.kind)
+  //
+  // ⚠️ 只记失败，不记成功：日志环只有 200 条，成功请求会把它们冲掉。
   const logged = pool
     .appendLog({
       at: Date.now(),
@@ -794,6 +1007,15 @@ function streamResponse(
      *（我为此连续几轮改错地方，见 AGENTS.md）。
      */
     clientGone?: () => boolean
+    /**
+     * ⚠️ **只记账、不罚号**：用于「上游拒了但定位不到错误帧」这种
+     * **无法归因**的失败（见 `nonStreamingResponse` 空响应兜底的说明）。
+     *
+     * 与 `onError` 的区别：`onError` 会 `applyFailure`（罚账号），
+     * 而这里只让用量面板知道「这次请求失败了」。
+     * 混用会让上游抽风误伤健康账号。
+     */
+    onUnattributableFailure?: (reason: string) => void
   },
   /**
    * 客户端要**非流式**时传 true：内部仍按流式读上游，但最后聚合成一个
@@ -834,7 +1056,7 @@ function streamResponse(
 
       try {
         for (;;) {
-          const { done, value } = await reader.read()
+          const { done, value } = await readWithIdleTimeout(reader)
           if (done) break
           // ⚠️ `{stream:true}` 必需：多字节字符可能跨 chunk，否则解码出乱码
           buffer += decoder.decode(value, { stream: true })
@@ -912,7 +1134,22 @@ function streamResponse(
           `[stream] aborted clientGone=${clientGone} frames=${frameSeq}` +
             ` ms=${Date.now() - streamStartedAt} err=${msg.slice(0, 160)}`,
         )
-        hooks.onError(msg)
+        // ## 🔴 「客户端取消」绝不能记成账号失败（真实缺陷，2026-11-27）
+        //
+        // 这里**曾经**算出 `clientGone` 却只用来打日志，紧接着无条件
+        // `hooks.onError(msg)` —— 而全部 4 个调用点的 `onError` 都是
+        // `applyFailure({ kind: punishmentForStreamError(msg) })`，
+        // 对非 11128 一律返回 `'breaker'`。
+        //
+        // ⇒ **用户点「停止」/关标签页 3 次，就熔断一个完全健康的账号 30 分钟**。
+        //   症状正是本项目反复踩到的那个：「账号明明好的，却越来越用不了」。
+        //
+        // ⚠️ 这正是 AGENTS §9.1b②d 声称已修的缺陷 —— 那轮只修了
+        // `nonStreamingResponse`，流式这条**只加了判别、没加分支**。
+        // 判别算了却不用，比不算更糟：它会让人以为已经处理过了。
+        if (!clientGone) {
+          hooks.onError(msg)
+        }
         hooks.onFinish?.(undefined)
         controller.enqueue(encoder.encode(errorFrame(msg)))
         controller.enqueue(encoder.encode(doneFrame()))
@@ -1082,6 +1319,9 @@ async function handleProviderChat(input: {
                 // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
                 //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
                 clientGone: () => request.signal.aborted,
+                onUnattributableFailure: () => {
+                  recordFailedRequest(pool, ctx, `${providerId}/${model}`, tried, Date.now(), 'upstream_empty_response')
+                },
                 onFirstChunk: () => {
                   const t = pool.noteSuccess(picked.uid, Date.now()).catch(() => {})
                   if (ctx !== undefined) ctx.waitUntil(t)
@@ -1116,6 +1356,48 @@ async function handleProviderChat(input: {
             refreshError instanceof Error ? refreshError.message : String(refreshError),
           )
         }
+      }
+
+      // ## 🔴 抛错型 provider 的失败**必须记账**（真实缺陷，2026-11-27）
+      //
+      // 除 opencode 外，cline/minimax/codearts/lobsterai/trae/qoder/qodercn/
+      // raccoon/zcode/loomy/gemini/minimaxintl 的 `chat()` 在非 2xx 时**抛
+      // `ProviderError`**（不走下面的 `!upstream.ok` 分支）。
+      //
+      // 而这个 catch 分支此前**只有** `lastError = …; continue` ——
+      // 全程没有 `applyFailure`。后果是这 12 家的 429 不写冷却、402 不硬冷却、
+      // 5xx 不熔断，`errTotal` **恒为 0**：面板上「错误数」永远是 0、账号永远
+      // 显示「健康」，但请求一直失败。
+      //
+      // ⚠️ 这正是 AGENTS §9.7 说的「记账失效是静默的」：用户看不出任何异常。
+      //
+      // ⚠️ **客户端取消不能记成账号失败**：qoder/zcode/gemini 会把
+      // 「请求已被客户端取消」原样抛进来。若不排除，用户点一次停止就换一个号
+      // （客户端都走了还在打 3 个号），而且记账也会冤枉健康账号。
+      const clientGone = request.signal.aborted
+      if (clientGone) {
+        lastError = { status: 499, message: '请求已被客户端取消（连接已断开）' }
+        continue
+      }
+
+      // 分类：优先用 `ProviderError.httpStatus`（它已经带上了上游状态码），
+      // 没有状态码时按 0 交给 `classify`（它会归为 network）。
+      // `ProviderError` 带 `httpStatus`（上游状态码）；其它异常按 0 走 network。
+      const status = error instanceof Error && 'httpStatus' in error
+        ? (error as { httpStatus: number }).httpStatus
+        : 0
+      const { kind } = classify(status, message)
+      const mapped = mapErrorToPunishment(kind)
+      if (mapped.punish) {
+        const t = pool
+          .applyFailure({
+            uid: picked.uid,
+            kind: mapped.dimension,
+            now: Date.now(),
+            reason: `${providerId}: ${message}`.slice(0, 200),
+          })
+          .catch(() => {})
+        if (ctx !== undefined) ctx.waitUntil(t)
       }
 
       lastError = { status: 502, message }
@@ -1162,6 +1444,11 @@ async function handleProviderChat(input: {
                 },
                 // ⚠️ 诊断用：区分「客户端断开」与「上游中断」
                 clientGone: () => request.signal.aborted,
+                // ⚠️ 无法归因的失败也记一笔（这条续期分支同样要接 ——
+                // 漏了它，「上游空响应」经这条路径失败时仍不可见）
+                onUnattributableFailure: () => {
+                  recordFailedRequest(pool, ctx, `${providerId}/${model}`, tried, Date.now(), 'upstream_empty_response')
+                },
                 onError: (message) => {
                   const t = pool
                     .applyFailure({
@@ -1250,12 +1537,31 @@ async function handleProviderChat(input: {
         : undefined
       const resolvedResetAt = refined.resetAt
         ?? (retryAfterMs === undefined ? undefined : Date.now() + retryAfterMs)
-      const failureKind: 'soft' | 'hard' | 'model' | 'breaker' =
+      // ## 🔴 分类必须走 `classify`，不能只看状态码（真实缺陷，2026-11-27）
+      //
+      // 原实现是三元式：402→hard、429→细分、**其余一律 breaker**。
+      // ⇒ 400/401/403/404/422 全被当成「账号坏了」而熔断，其中包括：
+      //   · `11115` 上下文超限、`11135` 图片无效 —— AGENTS §6.7 明令**不罚号**
+      //     （那是客户端请求的问题，换号也不会变好，罚号只是让健康号变少）；
+      //   · 400 参数错误（如 `temperature out of range`）—— 纯客户端问题；
+      //   · 401 鉴权失败 —— 该走续期/重新登录，不该熔断。
+      //
+      // ⇒ 复用 buddy 路径的同一套 `classify` + `mapErrorToPunishment`，
+      //   两条路径口径必须一致（此前只改了 buddy 路径，又是「修一半」）。
+      const { kind: providerKind } = classify(upstream.status, text)
+      const providerMapped = mapErrorToPunishment(providerKind)
+      const failureKind: 'soft' | 'hard' | 'model' | 'breaker' | 'degrade' | 'session_dead' =
         upstream.status === 402
           ? 'hard'
           : upstream.status === 429
             ? refined.dimension
-            : 'breaker'
+            : providerMapped.dimension
+      // ⚠️ `punish === false`（如上下文超限 / 图片无效）⇒ **完全不罚号**，
+      // 但仍要换号（换一个号可能上下文预算更大）。
+      if (providerMapped.punish === false) {
+        lastError = { status: clientStatusFor(upstream.status, providerKind), message: text.slice(0, 300) }
+        continue
+      }
       await pool
         .applyFailure({
           uid: picked.uid,
@@ -1295,9 +1601,26 @@ async function handleProviderChat(input: {
         // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
         //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
         clientGone: () => request.signal.aborted,
+        // ⚠️ 同上：无法归因的失败也要记账（模型名带供应商前缀，与成功记录一致）
+        onUnattributableFailure: () => {
+          recordFailedRequest(pool, ctx, `${providerId}/${model}`, tried, Date.now(), 'upstream_empty_response')
+        },
         onFirstChunk: () => {
           const t = pool.noteSuccess(picked.uid, Date.now()).catch(() => {})
           if (ctx !== undefined) ctx.waitUntil(t)
+          // ## 🔴 主成功路径**必须**绑定会话（真实缺陷，2026-11-27）
+          //
+          // 会话粘性此前**只在两个「续期重试」分支里**绑定（:1081 / :1193），
+          // 而正常请求（不发生 401 重试）永远走不到那两条 ——
+          // ⇒ `getSession` 恒空、`bindSession` 从不发生
+          // ⇒ 「同一会话优先落同一账号」从未生效，上游 prompt cache 收益为 0。
+          //
+          // ⚠️ AGENTS §9.14 记着「会话粘性 ✅ 已修」，实际只接了一半；
+          // 而原有的单测断言「binds >= 2」恰好被那两个重试分支满足，
+          // 分辨不出主路径缺绑定 —— 典型的**假通过**（已补更精确的断言）。
+          if (sessionKey !== '' && ctx !== undefined) {
+            ctx.waitUntil(pool.bindSession(sessionKey, picked.uid, Date.now()).catch(() => {}))
+          }
         },
         onError: (message) => {
           const t = pool
@@ -1338,6 +1661,9 @@ async function handleProviderChat(input: {
     }
   }
 
+  // ⚠️ 同上：失败也要记用量（模型名带供应商前缀，与成功记录的口径一致）。
+  // ⚠️ 这条路径的 `lastError` 类型里没有 `kind` 字段，故不传错误类别。
+  recordFailedRequest(pool, ctx, `${providerId}/${model}`, tried, Date.now())
   return {
     response: jsonError(
       lastError?.status ?? 503,
@@ -1458,6 +1784,15 @@ async function nonStreamingResponse(
      * 不分清就会把用户的取消动作记成账号失败，进而熔断健康账号。
      */
     clientGone?: () => boolean
+    /**
+     * ⚠️ **只做记账、不惩罚账号**的回调：用于「上游拒了但定位不到错误帧」
+     * 这种**无法归因**的失败（见下方空响应兜底的说明）。
+     *
+     * 与 `onError` 的区别：`onError` 会触发 `applyFailure`（罚账号），
+     * 而这里**只是让用量面板知道「这次请求失败了」**。
+     * 混用会让上游抽风误伤健康账号。
+     */
+    onUnattributableFailure?: (reason: string) => void
   },
 ): Promise<Response> {
   const reader = upstreamBody.getReader()
@@ -1484,7 +1819,7 @@ async function nonStreamingResponse(
    */
   try {
     for (;;) {
-      const { done, value } = await reader.read()
+      const { done, value } = await readWithIdleTimeout(reader)
       if (done) break
       raw += decoder.decode(value, { stream: true })
     }
@@ -1660,6 +1995,9 @@ async function nonStreamingResponse(
     // 是账号问题还是上游临时抽风，而误记会让健康账号被冷却
     //（本项目反复踩到的「状态看着对、行为不对」型缺陷）。只如实回报给客户端。
     const snippet = raw.trim().slice(0, 200)
+    // ⚠️ 记一笔「失败」（**不罚号**）：否则这条最常走的失败路径
+    // 在用量面板里完全不可见（`failed` 恒 0）。
+    hooks.onUnattributableFailure?.('upstream_empty_response')
     return jsonError(
       502,
       '上游返回了空响应（既没有正文/思考内容，也没有可识别的错误帧）。'

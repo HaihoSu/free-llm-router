@@ -81,18 +81,19 @@ const LOBSTERAI_LOGIN_STATE_TTL_MS = 10 * 60 * 1000
  * 故会话设更长没有意义（粘回来也换不到令牌，只会得到 `invalid_grant`）。
  */
 const GEMINI_LOGIN_STATE_TTL_MS = 10 * 60 * 1000
-import type { AccountState } from './pool/state.js'
+import { isActive, type AccountState } from './pool/state.js'
 import type { ProviderModel } from './providers/types.js'
 import type { LoginCredential } from './upstream/auth.js'
 import { parseAuthDocument, parseAuthPayload } from './upstream/import.js'
 import { handleResponses } from './gateway/responses.js'
 import { handleCountTokens, handleMessages } from './gateway/messages.js'
-import { handleChatCompletions } from './gateway/server.js'
+import { handleChatCompletions, isAuthLikeFailure } from './gateway/server.js'
 import {
   type AuthResult,
   type SubkeyContext,
   authenticate,
   clientIpOf,
+  clientKeyOf,
   countUse,
 } from './gateway/authz.js'
 import { modelAllowed } from './store/apikeys.js'
@@ -201,16 +202,16 @@ import {
 import {
   buildTraeCallbackUrl,
   buildTraeLoginURL,
+  TRAE_LOCAL_CALLBACK_URL,
   exchangeTraeCallback,
   generateMachineId,
   generateDeviceId,
   generateTraeLoginState,
   parseTraeCallback,
-  TRAE_LOCAL_CALLBACK_URL,
   TRAE_LOGIN_CALLBACK_PATH,
   TRAE_LOGIN_STATE_TTL_MS,
 } from './providers/trae.js'
-import { panelAsset, securityHeaders, loginSecurityHeaders } from './panel/index.js'
+import { FAVICON_SVG, panelAsset, securityHeaders, loginSecurityHeaders } from './panel/index.js'
 
 // DO 类必须从入口导出，否则 wrangler 找不到绑定目标。
 export { AccountPoolDO, TaskRunnerDO }
@@ -251,11 +252,31 @@ function isV1Request(request: Request): boolean {
   }
 }
 
+/**
+ * CORS 允许的请求头。
+ *
+ * ## ⚠️ 必须覆盖**服务端实际会接受**的每个头（黑盒排查实测，2026-11-27）
+ *
+ * 原来只写了 `authorization, content-type`。而 `/v1/messages` 明确支持
+ * `x-api-key`（Claude Code / Anthropic SDK 发的就是这个头，不是
+ * `Authorization`），请求还带 `anthropic-version` —— 浏览器预检
+ * `Access-Control-Request-Headers: x-api-key,anthropic-version` 时，
+ * 因不在允许列表而**预检失败**，浏览器直接不放行请求。
+ *
+ * ⚠️ 症状是「服务端支持，但浏览器用不了」，而**用 curl 测一切正常**
+ * —— 所以这条只有在浏览器里才会暴露，极难归因。
+ *
+ * ⇒ 允许列表必须与 `clientKeyOf` 实际接受的头**逐字对应**。
+ * 将来再加接受的头，这里必须同步。
+ */
+const CORS_ALLOW_HEADERS = 'authorization, content-type, x-api-key, anthropic-version'
+
 function withCors(response: Response): Response {
   const headers = new Headers(response.headers)
   headers.set('access-control-allow-origin', '*')
-  // ⚠️ `Authorization` 必须在允许列表里：否则浏览器不会把密钥发出去。
-  headers.set('access-control-allow-headers', 'authorization, content-type')
+  // ⚠️ 允许列表见 {@link CORS_ALLOW_HEADERS}：漏掉任何一个服务端支持的头，
+  // 都会让浏览器端静默失败。
+  headers.set('access-control-allow-headers', CORS_ALLOW_HEADERS)
   headers.set('access-control-allow-methods', 'GET, POST, OPTIONS')
   // ⚠️ 预检结果缓存 24 小时：否则**每个**请求都多一次 OPTIONS 往返，
   // 对流式对话这种高频场景是纯粹的延迟浪费。
@@ -298,9 +319,19 @@ async function authorized(request: Request, env: Env): Promise<boolean> {
   // ⚠️ fail-closed：没配密钥就是配置错误，不能静默放行。
   if (expected === undefined || expected === '') return false
 
-  const header = request.headers.get('authorization') ?? ''
-  const prefix = 'Bearer '
-  const provided = header.startsWith(prefix) ? header.slice(prefix.length) : ''
+  // ## ⚠️ 必须同时接受 `x-api-key`（黑盒排查实测，2026-11-27）
+  //
+  // `/messages` 是 `/v1/messages` 的别名，走**这条**鉴权闸门，而它原先只认
+  // `Authorization: Bearer`。于是同一份密钥：
+  //   · 打 `/v1/messages`（走 `guardV1` → `clientKeyOf`）⇒ 200
+  //   · 打 `/messages`（走这里）⇒ **401**
+  //
+  // ⚠️ 症状是「同一个密钥、两个路径，一个通一个不通」，而 README 明确承诺
+  // 支持 `x-api-key`。改成与 `clientKeyOf` 同口径：优先 Authorization，
+  // 没有才用 x-api-key；两个都给且不同则拒绝（不允许「任选一个能过」）。
+  const { key, conflict } = clientKeyOf(request)
+  if (conflict) return false
+  const provided = key
   // 即使 provided 为空也执行比较，保持耗时形状
   return await constantTimeEqual(provided, expected)
 }
@@ -350,10 +381,23 @@ async function withRefreshRetry<T>(
     //
     // 宁可偶尔多试一次续期（续期失败会走 catch 落回原错误），
     // 也不要漏掉真正的鉴权失败。
-    const isAuth = /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|APIG\.0602|\b401\b|\b403\b/i.test(
-      message,
-    )
-    if (!isAuth) throw error
+    // ## 🔴 必须复用 `isAuthLikeFailure`，不要在这里另写一份正则
+    //
+    // 这里原先是一份**独立的**旧正则：`invalid.?token` / `token.?expir`。
+    // 而 `gateway/server.ts` 的同名判据早已改成
+    // `invalid[\W_]+(?:\w+[\W_]+){0,2}?token`（因为 `.?` 漏掉了
+    // minimax 的 `invalid access token`）。
+    //
+    // ⇒ 两份判据分叉的后果：minimax 令牌过期时，**`/v1/models` 不会续期**
+    //   （只有对话路径靠 401 兜底才活）—— 目录里那一家的模型会整批消失，
+    //   用户以为「这家没模型了」。
+    //
+    // ⚠️ 这是本项目「同一个 bug 只修一半」的第 3 次（前两次见
+    // `clientGone` 与 SSE 前缀解析）。**同一条判据只能有一个实现。**
+    const status = error instanceof Error && 'httpStatus' in error
+      ? (error as { httpStatus: number }).httpStatus
+      : 0
+    if (!isAuthLikeFailure(status, message)) throw error
 
     const provider = findProvider(providerId)
     if (provider?.refresh === undefined) throw error
@@ -1360,14 +1404,32 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     })
   }
 
-  // ── /favicon.ico：显式返回 204 ──
+  // ── /favicon.ico：返回**真正的图标**（不能是 204） ──
   //
-  // ⚠️ 浏览器对**每个**页面都会自动请求 `/favicon.ico`（无需 `<link>`）。
-  // 此前这个路径落进了下面的鉴权分支：未登录时返回 **401 JSON** ——
-  // 浏览器控制台凭空多一条错误，而这里本来就没有图标可给。
-  // 返回 204 No Content：合法、无内容、无副作用（不暴露任何信息）。
+  // 🔴 **这里返回 204 会让 `<link rel="icon">` 完全失效**（用户报障，2026-11-27）
+  //
+  // 浏览器对**每个**页面都会自动请求 `/favicon.ico`（即使已写了 `<link>`）。
+  // 原实现返回 `204 No Content` —— 那样确实「不报错」，但浏览器会把这个
+  // 204 当作「本站图标就是这个空响应」，于是**标签页图标始终空白**，
+  // 而我们写在 HTML 里的 `<link rel="icon">` 根本轮不到生效。
+  // 用户看到的就是「加了图标还是不显示图标」。
+  //
+  // ⚠️ 这个坑极隐蔽：`<link rel="icon">` 单独看完全正确、CSP 也放行了、
+  // curl 抓 HTML 也能看到该标签 —— 只有**真的用浏览器打开**才暴露，
+  // 因为决定权在浏览器那次额外请求上。
+  //
+  // ⇒ 改为返回与 `<link>` **同源同内容**的 SVG（常量集中在 panel/index.js，
+  //   两处各写一份必然漂移）。
   if (path === '/favicon.ico') {
-    return new Response(null, { status: 204, headers: securityHeaders() })
+    return new Response(FAVICON_SVG, {
+      status: 200,
+      headers: {
+        ...securityHeaders(),
+        'content-type': 'image/svg+xml; charset=utf-8',
+        // 静态资源可缓存；但别缓存太久，否则图标更新后用户看不到
+        'cache-control': 'public, max-age=86400',
+      },
+    })
   }
 
   // 老的 /panel 前缀（无尾斜杠）重定向到带斜杠，避免相对路径解析错误
@@ -1412,11 +1474,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   //   - `/v1/models`：无请求体，在这里就能判完；
   //   - 其余 `/v1/*`：交给各分支自己的 `guardV1()`。
   const isV1 = path.startsWith('/v1/')
+  // ⚠️ `/messages*` 是 `/v1/messages*` 的别名（Anthropic 官方客户端会直接用
+  // 不带 `/v1` 的形态），必须与 v1 同口径 —— 否则 CORS 预检与鉴权都会不一致
+  //（见 `authorized()` 与 {@link CORS_ALLOW_HEADERS} 的说明）。
+  const isV1Api = isV1 || path === '/messages' || path === '/messages/count_tokens'
 
   // ⚠️ CORS 预检：浏览器调用方会先发 `OPTIONS`。必须在**鉴权之前**处理 ——
   // 预检请求**不带** `Authorization`（那是浏览器的规定），
   // 它落到鉴权分支就只会拿到 401，于是真正的请求永远不会发出。
-  if (isV1 && request.method === 'OPTIONS') {
+  if (isV1Api && request.method === 'OPTIONS') {
     return withCors(new Response(null, { status: 204 }))
   }
 
@@ -1717,13 +1783,23 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       const state = generateTraeLoginState()
       const machineId = generateMachineId()
       const deviceId = generateDeviceId()
-      // ⚠️ 登录 URL 里的 `auth_callback_url` 必须是**本机**地址（2026-11-24 修正）。
-      // 原来填的是本服务的 origin，实测浏览器会停在 TRAE 的「网络错误」页 ——
-      // 与 `trae.ts` 里 `capabilities.login` 的结论一致（那里写着「别再试」）。
-      // 面板对 trae 显示「粘贴回调链接」输入框（占位符就是 127.0.0.1:18080），
-      // 说明这条人工搬运路径才是设计意图。
+      // 🔴 **发给 TRAE 的回调地址必须是 `127.0.0.1:18080/authorize`**，
+      // **不能**是本服务的 URL（用户报障「授权页显示 TRAE 自己的网络错误」的真因）。
+      //
+      // 见 `TRAE_LOCAL_CALLBACK_URL` 的完整说明：TRAE 的 `auth_type=local`
+      // 就是「本机回调」，非回环地址在浏览器那一程会停在 TRAE 的报错页。
+      //
+      // ⚠️ 注意两者的分工：
+      // - `authCallbackUrl` → 发给 TRAE（**固定回环地址**）；
+      // - `callbackUrl` → 只写进会话载荷供诊断（用户该粘回的链接形态）。
+      //
+      // 📌 合并上游时的取舍：本仓库早先的 8cf2c3e 是同一处修复的另一种写法
+      // （直接把 `TRAE_LOCAL_CALLBACK_URL` 传进 `buildTraeLoginURL`），
+      // 与上游这段等价但少了「诊断用 callbackUrl / 发给 TRAE 的 authCallbackUrl」
+      // 这个显式分工，故以**上游版本**为准，本仓库那条提交被吸收、不再保留。
+      const authCallbackUrl = TRAE_LOCAL_CALLBACK_URL
       const callbackUrl = buildTraeCallbackUrl(url.origin, state)
-      const authUrl = buildTraeLoginURL(machineId, deviceId, TRAE_LOCAL_CALLBACK_URL)
+      const authUrl = buildTraeLoginURL(machineId, deviceId, authCallbackUrl)
       const expiresAt = Date.now() + TRAE_LOGIN_STATE_TTL_MS
       // ⚠️ `expiresAt` 也存进载荷：回调回写凭证时要沿用它（否则每次回跳都会把
       // 窗口续满 —— `getLoginSession` 不回传 expires_at，见 store/db.ts:128）。
@@ -1736,6 +1812,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           machineId,
           deviceId,
           callbackUrl,
+          authCallbackUrl,
           createdAt: Date.now(),
           expiresAt,
         },
@@ -3509,7 +3586,22 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const accounts = await pool.listAccounts(realm, Date.now())
     const out: Array<Record<string, unknown>> = []
+    // ⚠️ **只扫腾讯系账号**（黑盒排查实测，2026-11-27）
+    //
+    // `listTasks` 打的是**腾讯** `/v2/report` 协议（成长任务是 WorkBuddy 独有
+    // 体系）。此前这里遍历**所有**账号，于是 14 个账号**全部**报
+    // `任务列表拉取失败（auth_error）：upstream 401` —— 而其中多数账号
+    // 对话完全正常，那个 401 是「用 Trae 的凭据打腾讯端点」必然的结果。
+    //
+    // ⚠️ 这种输出是**误导性**的：用户看到「全部账号任务拉取失败」，会以为
+    // 账号全坏了，而真实原因是扫描范围错了。
+    //
+    // ⇒ 判据与 `daily-all` 一致：只处理 `ENV_BOUND_PROVIDER`（buddy）的账号。
+    //   其它家**不入结果**（不是「失败」，而是「不适用」）。
     for (const a of accounts) {
+      // ⚠️ 判据是「这一家是不是 buddy」，**不是**「是不是默认供应商」——
+      // 默认值已改成 Trae，按默认值过滤会让 Trae 账号被错当腾讯系。
+      if ((a.provider ?? LEGACY_PROVIDER) !== ENV_BOUND_PROVIDER) continue
       const credential = (await pool.getCredential(a.uid)) as LoginCredential | undefined
       if (credential === undefined) { out.push({ uid: a.uid, error: '无凭据' }); continue }
       try {
@@ -3746,7 +3838,31 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         provider: a.provider ?? LEGACY_PROVIDER,
         nickname: a.nickname,
         disabled: a.disabled,
-        reason: a.reason,
+        /**
+         * ⚠️ **`reason` 必须按「当前是否真的被惩罚」过滤后再回** ——
+         * 它是一个**自由文本附注**，历史上不会在成功时被清
+         *（`noteSuccess` / `clearCooldowns` 都漏了，已修，但**存量数据仍是脏的**）。
+         *
+         * 线上实例（2026-11-27）：一个 buddy 账号 `coolKind:''` `until:0`
+         * `fails:0`，完全健康，`reason` 却挂着 **10-17 的**
+         * `waf_blocked: Illegal API invocation from an unapproved channel`。
+         *
+         * ⇒ 直接回原值等于把一条六周前的失败原因当成**当前状态**展示，
+         * 而这会把排查引向完全错误的方向（我据此差点去改一个没坏的指纹）。
+         *
+         * 判据只用**带时间语义**的字段：`disabled` / `coolKind` / `until` /
+         * `breakerUntil` / `degradeUntil` / `fails`。任一为「当前仍在生效」
+         * 才回 `reason`；否则它必然是陈旧残留，回空串。
+         *
+         * ⚠️ 这里**不改存储**，只改呈现 —— 清理存量是写入侧的事，
+         * 而读侧必须自证，否则「已修但旧数据还在」这种状态会一直误导人。
+         */
+        reason: (a.disabled
+          || isActive(a.until, Date.now())
+          || isActive(a.breakerUntil, Date.now())
+          || isActive(a.degradeUntil, Date.now()))
+          ? a.reason
+          : '',
         credits: a.credits,
         coolKind: a.coolKind,
         until: a.until,
@@ -3970,9 +4086,27 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           //
           // ⚠️ 只在这里补一次：`/v1/models` 的**所有供应商条目**都经过这一行，
           // 逐家各写一遍必然漏（本项目已多次吃过「只改一半」的教训）。
+          // ⚠️ **必须补 OpenAI 规范的三个必填字段**（黑盒排查实测）
+          //
+          // 单家条目此前只有 `...base`（`ProviderModel`，不含这三个字段）
+          // ⇒ 13/15 的条目缺 `object`、`owned_by`，**全部**缺 `created`。
+          //
+          // ⚠️ 为什么必须补：客户端（Cherry Studio / Open WebUI / OpenAI SDK 等）
+          //   按 OpenAI 规范读 `object` 与 `owned_by`。缺失时各客户端表现不一：
+          //   有的直接跳过该条目（模型列表莫名变短），有的把归属显示成空。
+          //   而这些条目**功能完全正常** —— 属「规范不合规导致的假故障」。
+          //
+          // `created` 用 0（与 `gateway/models.ts` 的既有口径一致）：
+          // 我们无从得知上游模型的真实创建时刻，**编造一个具体时间**
+          // 比如实给 0 更糟（那是在伪造数据）。
           data.push({
             ...base,
             id: `${providerId}/${m.id}`,
+            object: 'model',
+            created: 0,
+            // ⚠️ 归属是**该供应商**，不是默认供应商 —— 默认值已改成 Trae，
+            // 写错会把腾讯的模型标成「属于 Trae」。
+            owned_by: providerId,
             // ⚠️ **优先用 provider 解析出的真实倍率**（buddy 的 `credits` 字段）。
             // 只有该家没提供时才退回「从模型名抠」—— 名字里通常不写倍率，
             // 抠出来 39/46 都是空（我第一版就是这么错的）。
@@ -4033,6 +4167,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       data.push({
         id: `${AGGREGATE_PROVIDER_ID}/${AGGREGATE_AUTO}`,
         object: 'model',
+        // ⚠️ OpenAI 规范必填。聚合是虚拟条目、没有真实创建时刻，
+        // 用 0（与单家条目、`gateway/models.ts` 同口径）——
+        // 编造一个具体时间比如实给 0 更糟。
+        created: 0,
         owned_by: AGGREGATE_PROVIDER_ID,
         name: '自动选择（临期优先）',
         priceFactor: cheapestOf(
@@ -4058,6 +4196,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         data.push({
           id: `${AGGREGATE_PROVIDER_ID}/${v.key}`,
           object: 'model',
+          created: 0,
           owned_by: AGGREGATE_PROVIDER_ID,
           // ⚠️ 兜底到 key：万一某条目 name 为空，也不该给一个空单元格
           name: v.name || v.key,

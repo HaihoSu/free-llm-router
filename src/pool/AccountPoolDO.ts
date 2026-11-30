@@ -32,6 +32,7 @@ import {
   healthyForModel,
   isActive,
   modelExempt,
+  nicknameWorthUpdating,
   normalizeAccountState,
   pruneExpired,
 } from './state.js'
@@ -649,6 +650,26 @@ export class AccountPoolDO extends DurableObject<Env> {
 
     state.successCount += 1
     state.lastSuccess = now
+    /**
+     * ⚠️ **必须清 `reason`** —— 它是上一次失败的**遗留文案**，不是当前状态。
+     *
+     * ## 真实缺陷（线上实测，2026-11-27）
+     *
+     * 一个 buddy 账号的实际状态是：
+     * `coolKind:''` `until:0` `fails:0` `breakerUntil:0`（**完全健康**），
+     * 但 `reason` 仍挂着 **10-17 的**
+     * `waf_blocked: Illegal API invocation from an unapproved channel`。
+     *
+     * ⇒ `/admin/accounts` 把这条**六周前的**失败原因当成当前状态显示，
+     * 而 `reason` 只在 `revive()` / `setDisabled()` 里被清 ——
+     * **正常成功路径从来不清它**。我据此差点判定「国内版 11-21 之后全挂了」，
+     * 实际它只是因为被手动关闭而没再走请求，一开启立刻 4/4 成功。
+     *
+     * ⚠️ 这类陈旧字段比缺字段更危险：**它会主动误导归因**。
+     * 判「当前是否被惩罚」只能看 `coolKind` / `until` / `fails` /
+     * `breakerUntil` 这些**带时间语义**的字段，`reason` 只是它们的附注。
+     */
+    state.reason = ''
     state.fails = 0
     state.retryCount = 0
     state.breakerUntil = 0
@@ -770,7 +791,28 @@ export class AccountPoolDO extends DurableObject<Env> {
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
   }
 
-  /** 创建账号（供导入 / 登录流程调用）。已存在则覆盖凭证以外的状态。 */
+  /**
+   * 创建账号（供导入 / 登录流程调用）。
+   *
+   * ## 已存在时：**只补昵称，运行状态一律保留**
+   *
+   * ⚠️ 原注释写着「已存在则覆盖凭证以外的状态」，但实现是**直接 return**，
+   * 什么都不覆盖 —— 注释与代码不符（真实缺陷，2026-11-27）。
+   *
+   * 后果：**重复导入同一个账号永远修不好它的昵称**。线上实况：qoder /
+   * qodercn / raccoon 的卡片显示 `qoder:019fabe2-…` 这样一串 uuid，
+   * 而凭据里明明有真实昵称。第一次导入时账户已建、昵称取的是当时的
+   * 兜底值，之后再导入就被这里 `return` 丢掉，且**不报错**。
+   *
+   * ## 为什么不覆盖整个 state
+   *
+   * 「重新导入凭据」**不该重置运行状态** —— 冷却、熔断、失败计数、
+   * `disabled`、签到记录都是运行期积累的。覆盖等于「重导入就洗白账号」，
+   * 会让被风控的号看起来又健康了（`AGENTS.md §7.2` 幂等纪律）。
+   *
+   * ⇒ 只补**展示态**（昵称），且只在「现有值没有信息量」时才补
+   *（判据见 `nicknameWorthUpdating`）。
+   */
   async createAccount(
     input: { uid: string; nickname: string; realm: string; provider?: string },
     now: number,
@@ -778,7 +820,15 @@ export class AccountPoolDO extends DurableObject<Env> {
     const existing = readAccount(this.ctx.storage.sql, input.uid)
     if (existing !== undefined) {
       const parsed = normalizeAccountState(JSON.parse(existing))
-      if (parsed !== undefined) return parsed
+      if (parsed !== undefined) {
+        // ⚠️ 只在「现有昵称没信息量」时补 —— 否则用户在面板上改过的名字
+        // 会被下一次导入悄悄冲掉。
+        if (nicknameWorthUpdating(parsed.nickname, input.nickname, parsed.uid)) {
+          parsed.nickname = input.nickname
+          writeAccount(this.ctx.storage.sql, parsed.uid, parsed.realm, JSON.stringify(parsed), now)
+        }
+        return parsed
+      }
     }
     const state = createAccountState(input)
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
@@ -981,6 +1031,9 @@ export class AccountPoolDO extends DurableObject<Env> {
         state.breakerUntil = 0
         state.degradeUntil = 0
         state.coolKind = ''
+        // ⚠️ 与 `noteSuccess` 同理：清了惩罚态就必须清掉附注文案，
+        // 否则「冷却已清、reason 还在」——面板会显示一条已不成立的失败原因。
+        state.reason = ''
         state.fails = 0
         state.retryCount = 0
         state.softStreak = 0

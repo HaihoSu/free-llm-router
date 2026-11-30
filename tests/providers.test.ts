@@ -888,14 +888,29 @@ test('🔴 qoder 单次推理必须有**自己的超时**（只透传 signal = �
   const ms = Number(m![1]!.replaceAll('_', ''))
   // 与参考实现的 `QODER_REQUEST_TIMEOUT_MS = 30_000` 一致
   assert.equal(ms, 30_000, '应与参考实现的 30s 一致')
-  // ⚠️ **发起推理的那次 fetch** 必须用上它（不能只是定义）
+  // ⚠️ **发起推理的那次 fetch** 必须真的用上它（不能只是定义）。
+  //
+  // ## ⚠️ 2026-11-28 更正：不能用 `AbortSignal.timeout` 裸套
+  //
+  // 原断言要求 `/AbortSignal\.timeout\(INFER_TIMEOUT_MS\)/` —— 而那个写法
+  // **本身就是缺陷**：`AbortSignal.timeout` 的计时器在 `fetch` 返回之后
+  // **仍然有效**，触发时会连**响应体读取一起 abort**
+  //（实测：fetch 先返回 200，随后读 body 抛 `TimeoutError`）
+  // ⇒ 所有长于 30 秒的回答被截断（qoder 先输出思考，正文常在此之后才开始）。
+  //
+  // ⇒ 现在要求同时满足**两件事**（缺一不可）：
+  //   ① 有界：拿到响应头之前必须超时；
+  //   ② 不蔓延：拿到响应头之后必须 `stop()`，让流自由读。
   const i = src.indexOf('async function postQoderInfer')
-  const j = src.indexOf('\n}', src.indexOf('return await fetch(', i))
+  const j = src.indexOf('\n}', src.indexOf('bounded.stop()', i))
   const block = src.slice(i, j)
-  assert.ok(/AbortSignal\.timeout\(INFER_TIMEOUT_MS\)/.test(block),
-    '⚠️ 推理 fetch 必须带 AbortSignal.timeout(INFER_TIMEOUT_MS)')
-  assert.ok(/AbortSignal\.any\(\[request\.signal/.test(block),
-    '应与 request.signal 用 any 组合（客户端取消与超时都要生效）')
+  assert.ok(/boundedSignal\(request\.signal, INFER_TIMEOUT_MS\)/.test(block),
+    '⚠️ 推理 fetch 必须用 boundedSignal(INFER_TIMEOUT_MS) 建立有界信号')
+  assert.ok(/bounded\.stop\(\)/.test(block),
+    '🔴 拿到响应头后必须 stop() —— 否则超时会蔓延到流式读取期、截断长回答')
+  // ⚠️ 反向约束：不得再出现裸的 AbortSignal.timeout(INFER_TIMEOUT_MS)
+  assert.ok(!/AbortSignal\.timeout\(INFER_TIMEOUT_MS\)/.test(block),
+    '🔴 不得用裸 AbortSignal.timeout —— 那会连流一起切断')
 })
 
 test('🔴 zcode 余额：`balances: []` **不是**异常，且要认顶层无 `data` 的形态', () => {
@@ -2452,4 +2467,280 @@ test('🔴 IDE 版本必须是 genieVersion（不是 VS Code 基底 version）',
   const ua = cliUserAgentIntl()
   const parts = ua.match(/\d+\.\d+\.\d+/g) ?? []
   assert.equal(new Set(parts).size, 1, `国际版 UA 三段必须同值，实际：${ua}`)
+})
+
+// ─────────────── Raccoon 的 IAM 确认自愈（「账号老是失效」的真因） ───────────────
+
+test('🔴 Raccoon：400 IAM_CONFIRM_REQUIRED 必须自动确认并重试，不是「凭据失效」', async () => {
+  // ## 线上实测（2026-11-27）：用户报「Raccoon 账号老是失效」
+  //
+  // 症状：面板上一切正常（未停用、未冷却、`expiresAt` 还有 19 天），
+  // 但**所有**业务请求都回：
+  //   HTTP 400 {"biz_code":"IAM_CONFIRM_REQUIRED","code":200901,
+  //             "message":"iam_confirm_required"}
+  //
+  // ⚠️ 关键判据 —— 这**不是**凭据过期。我用同一端点做了三组对照：
+  //
+  // | 请求 | 结果 |
+  // |---|---|
+  // | 真实 access_token | **400** `IAM_CONFIRM_REQUIRED` (200901) |
+  // | 明显伪造的 token | **401** `AUTH_AUTHORIZATION_VERIFY_FAILED` (200003) |
+  // | 空 token | **401** `AUTH_ACCESS_TOKEN_MISSING` (200001) |
+  //
+  // ⇒ token 本身有效，只是这个 IAM 会话需要一次「确认」动作。
+  //   所以**续期 / 重新登录 / 换号全都治不好** —— 这才是它反复出现、
+  //   每次都被误判成「凭据又失效了」的原因。
+  //
+  // 解法：`POST /api/web/auth/v1/iam/confirm`（body `{}`）→ `{"code":0}`。
+  // 实测调用后**同一个 token 立刻恢复**：余额查询 400→200 并返回真实积分，
+  // 对话也恢复正常。故必须**自动**做，而不是让用户去查文档。
+  const src = readFileSync('src/providers/raccoon.ts', 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '')
+
+  // ① 端点常量必须存在且是 POST 目标
+  assert.ok(/RACCOON_IAM_CONFIRM_PATH\s*=\s*'\/api\/web\/auth\/v1\/iam\/confirm'/.test(src),
+    '应有 IAM 确认端点常量（实测该路径存在；GET 会 404，必须 POST）')
+  assert.ok(/RACCOON_IAM_CONFIRM_CODE\s*=\s*200901/.test(src),
+    '应记录上游数字码 200901')
+  assert.ok(/RACCOON_IAM_CONFIRM_BIZ_CODE\s*=\s*'IAM_CONFIRM_REQUIRED'/.test(src),
+    '应记录上游业务码 IAM_CONFIRM_REQUIRED')
+
+  // ② 信封必须保留 biz_code（否则判据只能靠数字码，服务端改码就失效）
+  assert.ok(/bizCode\s*:\s*string/.test(src), '信封类型应含 bizCode')
+  assert.ok(/record\.biz_code/.test(src), 'parseEnvelope 应读取 biz_code')
+
+  // ③ **两条路径**都要自愈：通用请求 + 对话（对话不经过通用请求，自己发 fetch）
+  const onceIdx = src.indexOf('async function raccoonRequestOnce')
+  const reqIdx = src.indexOf('async function raccoonRequest(')
+  assert.ok(reqIdx > 0 && onceIdx > reqIdx, '应有「自愈层 + 单次请求」两段结构')
+  const healBlock = src.slice(reqIdx, onceIdx)
+  assert.ok(/isIamConfirmRequired\(envelope\)/.test(healBlock), '通用请求层应判定 IAM 确认')
+  assert.ok(/await confirmRaccoonIam\(/.test(healBlock), '通用请求层应执行确认')
+  assert.ok(/raccoonRequestOnce\(credential, path, init, signal\)/.test(healBlock),
+    '⚠️ 确认后必须**重发**原请求（确认只改服务端会话状态，token 不变）')
+
+  // ⚠️ 取 `chat` 函数体时**不能用注释分隔符当终点** —— 上面的 strip 已把
+  // 行注释去掉，`// ── 余额` 根本不存在 ⇒ `indexOf` 返回 -1 ⇒ 窗口取到
+  // **文件末尾**，把 `looksLikeIamConfirm` 的**定义**也包了进去，
+  // 于是断言永远为真（假通过，我实测发现了）。
+  //
+  // ⇒ 用「函数体结束」定位：从函数头向后，找第一个顶格（列 0）的 `}`。
+  const chatIdx = src.indexOf('async function chat(')
+  assert.ok(chatIdx > 0, '应有 chat 函数')
+  const chatEnd = src.indexOf('\n}', chatIdx)
+  assert.ok(chatEnd > chatIdx, 'chat 函数应有收尾')
+  const chatBlock = src.slice(chatIdx, chatEnd)
+  assert.ok(/looksLikeIamConfirm\(/.test(chatBlock),
+    '⚠️ 对话路径必须**单独**判一次 IAM 确认 —— 它不经通用请求层，漏了就成为唯一还坏着的端点')
+
+  // ④ 只重试一次：确认后仍失败就如实报错，不做无限循环
+  //
+  // ⚠️ 统计必须**排除函数定义行**（`async function raccoonRequestOnce(`），
+  // 否则「定义 + 一次调用」会数成 2，断言永远红 —— 我第一版就踩了这个。
+  const retryCalls = (healBlock.match(/return await raccoonRequestOnce\s*\(/g) ?? []).length
+  assert.equal(retryCalls, 1, '⚠️ 确认后只重试一次（无限重试会放大上游压力并埋掉真因）')
+  // 且**不得**出现递归调用自身（那会绕过单次重试的上限）
+  assert.ok(!/return await raccoonRequest\(/.test(healBlock),
+    '⚠️ 自愈层不得递归调用自身（应调 raccoonRequestOnce）')
+})
+
+test('⚠️ IAM 确认失败不得抛出，要让**重发的业务请求**决定最终错误', () => {
+  // 确认只是「顺手自愈」的一步。若它抛错，调用方拿到的是「确认失败」这种
+  // 没信息量的错误，而**丢掉**了业务请求的真实答复 —— 后者才有诊断价值
+  //（比如确认后仍 400，说明是账号级真故障，如需网页端完成协议）。
+  const src = readFileSync('src/providers/raccoon.ts', 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '')
+  const i = src.indexOf('async function confirmRaccoonIam')
+  assert.ok(i > 0, '应有 confirmRaccoonIam')
+  const body = src.slice(i, src.indexOf('\n}', src.indexOf('catch', i)) + 2)
+  assert.ok(/catch\s*\(/.test(body), '⚠️ 确认失败必须被 catch 住')
+  assert.ok(!/throw /.test(body), '⚠️ 确认失败不得抛出（否则真实业务错误被掩盖）')
+})
+
+test('🔴 Raccoon IAM 自愈的**端到端**行为（真实执行，非文本断言）', async () => {
+  // 上面那条是源码断言（快，但只能证明「代码长得对」）。
+  // 这条**真的跑一遍**：用假 fetch 复现上游两种响应，验证
+  //   ① 首个业务请求回 400 IAM_CONFIRM_REQUIRED；
+  //   ② 代码自动 POST /iam/confirm；
+  //   ③ 随后**重发**业务请求并成功拿到数据。
+  //
+  // ⚠️ 为什么非要有这条：`raccoonProvider.balance` 会走 `raccoonRequest`，
+  // 而自愈逻辑藏在那一层。只做文本断言的话，「自愈被挪到别处」「重发漏了
+  // 返回值」这类改动都可能表面正确、实际不工作。
+  const calls: Array<{ url: string; method: string }> = []
+  const realFetch = globalThis.fetch
+  // @ts-expect-error 测试桩：只为记录调用顺序与模拟上游
+  globalThis.fetch = async (url: unknown, init: { method?: string } | undefined) => {
+    const u = String(url)
+    calls.push({ url: u, method: init?.method ?? 'GET' })
+    if (u.includes('/iam/confirm')) {
+      return new Response(JSON.stringify({ code: 0, message: 'success' }), { status: 200 })
+    }
+    const confirmed = calls.some((c) => c.url.includes('/iam/confirm'))
+    if (!confirmed) {
+      return new Response(JSON.stringify({
+        biz_code: 'IAM_CONFIRM_REQUIRED',
+        // ⚠️ 这里必须写字面量：上面 `const { RACCOON_IAM_CONFIRM_CODE } = await import(...)`
+        // 在本函数**后面**才执行，桩函数里引用它会命中 TDZ 直接抛
+        // `is not defined`（我第一版就这么错的）。
+        code: 200901,
+        message: 'iam_confirm_required',
+        details: 'IAM confirmation required',
+      }), { status: 400 })
+    }
+    return new Response(JSON.stringify({
+      biz_code: 'OK', code: 0, message: 'success',
+      data: { available_points: 2854 },
+    }), { status: 200 })
+  }
+  try {
+    const { raccoonProvider, RACCOON_IAM_CONFIRM_CODE } = await import('../src/providers/raccoon.ts')
+    // `parseCredential` 不在顶层导出，走 provider 上挂的那份（同一实现）
+    const cred = raccoonProvider.parseCredential({
+      access_token: 'eyJhbGciOiJI.eyJpc3MiOiJ4aWFvaHVhbnhpb25nLmNvbS9pYW0iLCJzdWIiOiJwdS0xIn0.sig',
+      refresh_token: '',
+      user_id: 'pu-test',
+    })
+    const bal = await raccoonProvider.balance(cred, AbortSignal.timeout(5_000))
+    assert.equal(bal.total, 2854, '确认后应拿到真实余额（证明重发成功）')
+    assert.ok(
+      calls.some((c) => c.url.includes('/iam/confirm') && c.method === 'POST'),
+      '⚠️ 必须自动 POST /api/web/auth/v1/iam/confirm（GET 会 404）',
+    )
+    assert.equal(
+      calls.filter((c) => c.url.includes('/points/v1/balance')).length, 2,
+      '⚠️ 确认后必须**重发**原业务请求',
+    )
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('🔴 Gemini 的 VALIDATION_REQUIRED 不得被判为「可换号重试」', () => {
+  // 线上实测（2026-11-27）：
+  //   `403 [VALIDATION_REQUIRED / PERMISSION_DENIED] Verify your account to continue.`
+  //
+  // 这是 Google 要求**账号本人**去网页完成验证 —— 换号无用（只有那一个号）、
+  // 重试永远同一结果、续期也无效。若判成「可重试」，网关会做无意义的换号循环，
+  // 并把真实原因埋进噪音里。
+  //
+  // ⚠️ 与 `SUBSCRIPTION_REQUIRED` / `quota` 必须**分开**：那些换号是有效的
+  //（别的账号可能还有额度）。这两类混为一谈会得出相反的错误处置。
+  return import('../src/providers/gemini.ts').then((g) => {
+    const body = '{"error":{"code":403,"message":"Verify your account to continue.",'
+      + '"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED"}]}}'
+    // ⚠️ 关键：这句断言本身**无法区分「有显式排除」与「正则恰好没匹配」** ——
+    // 我实测过：把 `VALIDATION_REQUIRED` 那行排除删掉，这条仍然绿
+    // （因为原正则 `quota|subscription|…` 本来就不含它）。
+    //
+    // ⇒ 必须构造一个**同时含两类关键词**的响应体，才能证明「排除优先于包含」。
+    //   上游完全可能这样下发（`details` 里既有 VALIDATION_REQUIRED，
+    //   `message` 里又提到 quota），那时若排除写漏就会误判成可换号。
+    assert.equal(g.isGeminiRetryable(403, body), false,
+      '⚠️ VALIDATION_REQUIRED 不得可重试（换号/重试都无用）')
+    const mixed = '{"error":{"code":403,"message":"quota validation failed",'
+      + '"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED"}]}}'
+    assert.equal(g.isGeminiRetryable(403, mixed), false,
+      '⚠️ 同时含 quota 字样时仍须排除（排除必须优先于包含匹配）')
+
+    // 反向：真正值得换号的 403 仍须可重试，别把筛子开太大
+    assert.equal(g.isGeminiRetryable(403, '{"error":{"status":"SUBSCRIPTION_REQUIRED"}}'), true,
+      '⚠️ SUBSCRIPTION_REQUIRED 应仍可换号')
+    assert.equal(g.isGeminiRetryable(403, '{"error":{"message":"quota exceeded"}}'), true,
+      '⚠️ quota 应仍可换号')
+
+    // 提示必须可执行（说清「去哪验」、「续期无效」）
+    const hint = g.geminiActionableHint(body)
+    assert.ok(hint !== undefined, 'VALIDATION_REQUIRED 应给出提示')
+    assert.ok(/accounts\.google\.com/.test(hint), '⚠️ 提示里必须给出具体地址')
+    assert.ok(/续期|重新登录/.test(hint), '⚠️ 必须说清「续期/重登无效」，否则用户会白试')
+    assert.equal(g.geminiActionableHint('{"error":{"message":"quota exceeded"}}'), undefined,
+      '其它错误不应附这条提示')
+  })
+})
+
+// ═══════════ Qoder 的「永久排队」system prompt 陷阱（2026-11-28） ═══════════
+
+test('🔴 Qoder：DSH 的系统提示词开头会让请求进「永不推进的队列」，必须改写', () => {
+  // ## 上游行为（核实自 magpie 的逐字 bisect，非推测）
+  //
+  // Qoder（尤其 CN）会把 **system prompt 含特定 agent 自我介绍**的请求放进
+  // 一个**永不推进的队列**：`10605`、前面没有别的请求、只回 keepalive，
+  // 直到客户端放弃。
+  //
+  // 触发条件（两条，都是逐字 bisect 得出的）：
+  //   ① **整句** `You are an AI agent powered by DeepSeek Harness.`
+  //      —— ⚠️ 这正是 **DSH 的系统提示词开头**（`dsh-system-prompt` 的
+  //      `includeHarnessIdentity`，order −1000）⇒ 我们经本服务调 Qoder 时
+  //      **必然命中**。把 `powered by` 前加一个逗号就立刻正常；
+  //   ② `You are <别的 agent 名>, a/an/the/...`
+  //
+  // ⚠️ bisect 明确记录了「工具、体积、max_completion_tokens、会话头都不影响，
+  //   差异就在那 48 个字符」—— 所以这**不是**猜测，是精确的字符级判据。
+  return import('../src/providers/qoder.ts').then((m) => {
+    // ① DSH 的真实开场白必须被改掉（否则我们必然踩坑）
+    const dsh = 'You are an AI agent powered by DeepSeek Harness. You are a coding agent.'
+    const fixed = m.defuseQoderQueueTraps(dsh)
+    assert.ok(!/agent powered by/.test(fixed), '🔴 必须拆开 `agent powered by`')
+    assert.ok(fixed.includes('agent, powered by'), '应在连接词前补逗号（上游认可形态）')
+    // ⚠️ 语义不能变：原句的关键词都得还在
+    for (const w of ['You are an AI agent', 'DeepSeek Harness']) {
+      assert.ok(fixed.includes(w), `⚠️ 改写不得丢失语义：${w}`)
+    }
+
+    // ② 别的 agent 名 + 逗号描述 ⇒ 拆成两句
+    const zcode = 'You are ZCode, an interactive coding agent.'
+    assert.ok(m.defuseQoderQueueTraps(zcode).includes('You are ZCode. You are an interactive'),
+      '⚠️ `You are X, a ...` 应拆成两句')
+
+    // ③ ⚠️ Qoder 自己的名字**不该**被改写（上游对它们不过滤，多改一次多一次风险）
+    const own = 'You are Qoder, an interactive coding agent.'
+    assert.equal(m.defuseQoderQueueTraps(own), own, '⚠️ Qoder 自己的名字不得改写')
+
+    // ④ 不含陷阱的普通文本必须**逐字不变**（不能顺手改动用户的内容）
+    const plain = 'You are a helpful assistant. Answer briefly.'
+    assert.equal(m.defuseQoderQueueTraps(plain), plain, '⚠️ 无陷阱文本必须原样返回')
+    assert.equal(m.defuseQoderQueueTraps(''), '', '空串应原样返回')
+  })
+})
+
+test('🔴 Qoder 必须**实际调用**这个改写（定义了但没用等于没修）', () => {
+  // ⚠️ 这是「只修一半」的经典形态：函数写好、单测过了，但调用点漏了。
+  //    故这里直接断言 `systemText` 的构造必须经过它。
+  const src = readFileSync('src/providers/qoder.ts', 'utf8')
+  assert.ok(/const systemText = defuseQoderQueueTraps\(/.test(src),
+    '🔴 systemText 的构造必须经过 defuseQoderQueueTraps')
+})
+
+test('🔴 Qoder 的 system 文本有两个入口：顶层字段 **与** messages 里的 system 消息', async () => {
+  // ## 真实漏洞（2026-11-28，我自己第一次只堵了一个入口）
+  //
+  // 我先把改写加在 `systemText`（来自顶层 `system` / `system_prompt` 字段），
+  // 单测也过了。但线上用 **messages 里放一条 `role:'system'` 消息** 测时，
+  // 请求仍然挂满 90 秒（正常应在 2 秒内回 `code=112`）—— 因为那条消息
+  // 走的是 `buildQoderHistory`，**完全绕过** `systemText`。
+  //
+  // ⇒ 两个入口都必须洗：
+  //   ① 顶层 `system` / `system_prompt` → `systemText`；
+  //   ② `messages[].role === 'system'` → `buildQoderHistory`。
+  //
+  // ⚠️ 这是本项目反复出现的「同一个问题有两个入口、只堵了一个」。
+  return import('../src/providers/qoder.ts').then((m) => {
+    const dsh = 'You are an AI agent powered by DeepSeek Harness.'
+
+    // 入口 ②：history 里的 system 消息必须被改写
+    const history = m.buildQoderHistory([{ role: 'system', content: dsh }])
+    assert.equal(history.length, 1)
+    const done = history[0]!.content
+    assert.equal(typeof done, 'string', 'system 消息的 content 应为字符串')
+    assert.ok(!/agent powered by/.test(done as string),
+      '🔴 messages 里的 system 消息也必须洗掉队列陷阱（否则照样挂死）')
+    assert.ok((done as string).includes('agent, powered by'), '应补逗号而不是删掉连接词')
+
+    // ⚠️ 用户消息**不得**被改写（那是用户要对模型说的话）
+    const userHist = m.buildQoderHistory([{ role: 'user', content: dsh }])
+    assert.equal(userHist[0]!.content, dsh, '⚠️ 用户消息必须原样保留，不得顺手改写')
+  })
 })

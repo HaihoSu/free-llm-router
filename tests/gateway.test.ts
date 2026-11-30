@@ -1901,3 +1901,665 @@ test('⚠️ requestHasImage：只认 content 数组里的 image_url 部件', ()
   // ⚠️ 绝不按 URL 下载（本项目的 SSRF 红线）
   assert.ok(!/fetch\(/.test(seg), '⚠️ 不得按 URL 下载图片')
 })
+
+// ═══════════ 2026-11-27 代码审计发现的缺陷（子代理审计 + 逐条复现） ═══════════
+
+/** 剥注释后读源码（本项目注释会逐字引用反例，不剥会假命中）。 */
+function stripSrc(code: string): string {
+  return code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+}
+
+test('🔴 流式路径：客户端取消不得记账（判别算了却不用，比不算更糟）', () => {
+  // ## 真实缺陷（子代理审计 + 复现，2026-11-27）
+  //
+  // `streamResponse` 的 catch 里算出了 `const clientGone = hooks.clientGone?.() === true`，
+  // 但**只用于打日志**，紧接着无条件 `hooks.onError(msg)`。而全部 4 个调用点的
+  // `onError` 都是 `applyFailure({ kind: punishmentForStreamError(msg) })`，
+  // 对非 11128 一律 `'breaker'`。
+  //
+  // ⇒ **用户点「停止」/关标签页 3 次，就熔断一个完全健康的账号 30 分钟。**
+  //   症状正是本项目反复踩的「账号明明好的，却越来越用不了」。
+  //
+  // ⚠️ AGENTS §9.1b②d 声称已修，但那轮只修了 `nonStreamingResponse`，
+  //    流式这条**只加了判别、没加分支**。判别算了却不用，比不算更糟 ——
+  //    它会让人以为已经处理过了。
+  const src = stripSrc(readFileSync('src/gateway/server.ts', 'utf8'))
+  const i = src.indexOf('const clientGone = hooks.clientGone?.() === true')
+  assert.ok(i > 0, '流式路径应算出 clientGone')
+  // 取这一段之后 600 字符（足以包住 onError 调用）
+  const block = src.slice(i, i + 600)
+  assert.ok(/if \(!clientGone\)/.test(block),
+    '🔴 onError 必须在 `if (!clientGone)` 里 —— 否则用户取消会熔断健康账号')
+  // ⚠️ 判据：`hooks.onError(msg)` 的**第一次**出现必须在 `if (!clientGone)` 之**后**。
+  // （我第一版写成「把 if 行删掉再看有没有裸 onError」，那是错的 ——
+  //   删掉条件行后剩下的正是受保护的调用，必然命中，断言永远红。）
+  const guard = block.indexOf('if (!clientGone)')
+  const firstOnError = block.indexOf('hooks.onError(msg)')
+  assert.ok(firstOnError > guard,
+    '⚠️ onError 只能出现在 `if (!clientGone)` 之后（之前出现即为无条件调用）')
+})
+
+test('🔴 抛错型 provider 的失败必须记账（12 家的冷却/熔断此前完全失效）', () => {
+  // ## 真实缺陷（子代理审计 + 复现）
+  //
+  // 除 opencode 外，cline/minimax/codearts/lobsterai/trae/qoder/qodercn/raccoon/
+  // zcode/loomy/gemini/minimaxintl 的 `chat()` 在非 2xx 时**抛 ProviderError**
+  //（不走 `!upstream.ok` 分支）。而那个 catch 分支此前**只有**
+  // `lastError = …; continue` —— 全程没有 `applyFailure`。
+  //
+  // ⇒ 这 12 家的 429 不写冷却、402 不硬冷却、5xx 不熔断，`errTotal` **恒为 0**：
+  //   面板「错误数」永远 0、账号永远显示健康，但请求一直失败。
+  //   AGENTS §9.7 说的「记账失效是静默的」正是这个形态。
+  const src = stripSrc(readFileSync('src/gateway/server.ts', 'utf8'))
+  // ⚠️ 锚点必须是**唯一**的那一行。`upstream = await provider.chat(` 在文件里
+  // 出现多次（续期重试里也有一处），用它 indexOf 会切到错误的 catch ——
+  // 我第一版就这么切错了，断言红得莫名其妙。
+  const anchorIdx = src.indexOf('const { kind } = classify(status, message)')
+  assert.ok(anchorIdx > 0, 'catch 分支应有 classify(状态码, 消息)')
+  const catchBlock = src.slice(Math.max(0, anchorIdx - 600), anchorIdx + 900)
+  // ⚠️⚠️ 断言必须锚到**我新增的那段**（`const mapped = mapErrorToPunishment`）。
+  //
+  // 我第一版只断言「catchBlock 里出现 applyFailure」—— 反向验证时把新增段
+  // 的 `if (mapped.punish)` 改成 `if (false)`，测试**仍然全绿**：
+  // 因为 catch 里本来就有**续期重试**分支的 `applyFailure`（那是 onError 回调
+  // 里的，与失败记账无关）。典型的「断言了但没检查对地方」。
+  //
+  // ⇒ 改为要求：catch 里必须**自己**做 classify → applyFailure，
+  //   且带客户端取消判别。
+  assert.ok(/const \{ kind \} = classify\(status, message\)/.test(catchBlock),
+    '🔴 catch 分支必须自己调 classify(状态码, 消息)')
+  assert.ok(/const mapped = mapErrorToPunishment\(kind\)/.test(catchBlock),
+    '🔴 catch 分支必须 mapErrorToPunishment')
+  assert.ok(/if \(mapped\.punish\) \{\s*\n\s*const t = pool\s*\n\s*\.applyFailure/.test(catchBlock),
+    '🔴 必须据 mapped.punish 真正落 applyFailure（不是别处的回调）')
+  assert.ok(/request\.signal\.aborted/.test(catchBlock),
+    '⚠️ catch 里必须排除「客户端取消」—— 否则用户停止会换号 + 冤枉记账')
+})
+
+test('🔴 provider 路径的错误分类必须走 classify，不能只看状态码', () => {
+  // ## 真实缺陷（子代理审计 + 复现）
+  //
+  // 原实现是三元式：`402→hard / 429→细分 / **其余一律 breaker**`。
+  // ⇒ 400/401/403/404/422 全被当成「账号坏了」而熔断，其中包括
+  // AGENTS §6.7 明令**不罚号**的两类：
+  //   · `11115` 上下文超限、`11135` 图片无效（客户端请求的问题，换号也不变好）
+  //   · 400 参数错误（如 `temperature out of range`）
+  //
+  // ⚠️ 子代理实测：opencode 回 `400 invalid parameter` → 也吃了 breaker。
+  const src = stripSrc(readFileSync('src/gateway/server.ts', 'utf8'))
+  const i = src.indexOf('const failureKind')
+  assert.ok(i > 0, '应有 failureKind 判定')
+  // ⚠️ 窗口必须**向前**扩：`classify(...)` 与 `providerMapped = ...` 都在
+  // `const failureKind` **之前**。只向后切会看不到它们，断言永远红
+  //（我第一版就是只切了 i..i+1200，白跑一轮）。
+  const block = src.slice(Math.max(0, i - 1600), i + 1200)
+  assert.ok(/mapErrorToPunishment|classify\(/.test(block),
+    '🔴 必须用 classify/mapErrorToPunishment，不能只用裸状态码三元式')
+  assert.ok(/providerMapped\.punish === false/.test(block),
+    '⚠️ 必须对「不该罚号」的类别直接跳过 applyFailure')
+
+  // ⚠️⚠️ **断言必须落到「实际用了哪个值」上**。
+  //
+  // 我第一版只查「block 里有没有 classify」—— 反向验证时把
+  // `providerMapped.dimension` 改回 `'breaker'`，测试**仍然全绿**
+  // （因为 classify 与 providerMapped 的赋值还在，只是结果没被用上）。
+  // 这就是典型的「断言了但没检查行为」。
+  //
+  // ⇒ 直接检查三元式的最后一个分支**不是**裸字符串 'breaker'。
+  const tail = block.slice(i - Math.max(0, i - 1600))
+  assert.ok(!/\?\s*'breaker'\s*\n\s*if \(providerMapped/.test(src.slice(i, i + 400)),
+    "🔴 分类的兜底分支不得写死 'breaker'（必须用 providerMapped.dimension）")
+  assert.ok(/providerMapped\.dimension/.test(src.slice(i, i + 400)),
+    '🔴 failureKind 的实际取值必须来自 providerMapped.dimension')
+})
+
+test('🔴 /v1/responses 与 /v1/messages 也必须有空响应兜底', () => {
+  // ## 真实缺陷（子代理实测）
+  //
+  // 两个适配器自己 `aggregateSse` 后直接 `Response.json(...)`，
+  // **没有** chat 路径那套「无内容 ⇒ 报 502」的兜底。
+  // 上游回 `200 + 流内错误帧` 时：
+  //   · `/v1/responses` → `200 status:"completed"`、`output[0].content[0].text == ""`
+  //   · `/v1/messages`  → `200 content: []`、`stop_reason:"end_turn"`
+  // ⇒ **把一次失败伪装成成功**（AGENTS：空回复比报错更糟）。
+  for (const f of ['src/gateway/responses.ts', 'src/gateway/messages.ts']) {
+    const src = stripSrc(readFileSync(f, 'utf8'))
+    assert.ok(/findUpstreamError\(raw\)/.test(src),
+      `🔴 ${f} 必须用 findUpstreamError 检查上游错误帧`)
+    assert.ok(/isContentless\(/.test(src),
+      `🔴 ${f} 必须有「无内容 ⇒ 报错」的兜底`)
+    // 兜底必须**早于**成功返回
+    const fallback = src.indexOf('isContentless(')
+    const okReturn = src.indexOf('Response.json(to', fallback)
+    assert.ok(okReturn > fallback,
+      `⚠️ ${f} 的兜底必须排在成功返回之前`)
+  }
+})
+
+test('🔴 content_block index 必须单调递增（并行工具调用会撞车）', () => {
+  // ## 真实缺陷（子代理实测）
+  //
+  // 原实现 `toolIndex = Math.max(textIndex, 0) + 1` 从文本块下标**反推**工具块下标：
+  // ① 两个并行 tool_use 都拿 index 1；② 工具后再出正文时又撞上工具块。
+  //
+  // ⚠️ Claude Code 按 index 维护块数组，同 index 会覆盖 ⇒ 工具参数错乱/工具名丢失。
+  //    而工具调用是 agent 场景的**主路径**。
+  const src = stripSrc(readFileSync('src/gateway/messages.ts', 'utf8'))
+  assert.ok(/let nextBlockIndex = 0/.test(src), '应有单调分配器')
+  assert.ok(/toolIndex = nextBlockIndex/.test(src), '⚠️ 工具块应取 nextBlockIndex')
+  assert.ok(/textIndex = nextBlockIndex/.test(src), '⚠️ 文本块也应取 nextBlockIndex')
+  assert.ok(!/toolIndex = Math\.max\(textIndex, 0\) \+ 1/.test(src),
+    '🔴 不得再从 textIndex 反推（那正是撞车的原因）')
+})
+
+test('🔴 Responses 流式必须用**持久** TextDecoder（中文会被切坏）', () => {
+  // ## 真实缺陷（子代理实测）：把「你好世界」首字节切开 ⇒ 输出 `�好世界`
+  //
+  // 原写法每个 chunk 都 `new TextDecoder().decode(chunk, {stream:true})`
+  // —— 新建的 decoder 没有上一块的残留字节，`stream:true` 等于没用。
+  //
+  // ⚠️ 这是**偶发**的：短回答往往一个 chunk 就完事，长中文才会切到字符中间，
+  //    所以极易漏测。同项目的 `messages.ts` 用的是持久 decoder（两种写法）。
+  const src = stripSrc(readFileSync('src/gateway/responses.ts', 'utf8'))
+  const transformIdx = src.indexOf('transform(chunk')
+  assert.ok(transformIdx > 0, '应有 transform')
+  const inTransform = src.slice(transformIdx, transformIdx + 400)
+  assert.ok(!/new TextDecoder\(\)/.test(inTransform),
+    '🔴 transform 内不得新建 TextDecoder（会让 stream:true 失效）')
+  assert.ok(/decoder\.decode\(chunk/.test(inTransform), '⚠️ 应复用外层 decoder')
+
+  // 行为验证：真跑一遍，确认多字节不会被切坏
+  return import('../src/gateway/responses.ts').then((m) => {
+    // 逐个字节喂一段中文 SSE，检查正文有没有 U+FFFD
+    const frames = ['data: {"choices":[{"delta":{"content":"你好世界"}}]}\n\n', 'data: [DONE]\n\n'].join('')
+    const bytes = new TextEncoder().encode(frames)
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const b of bytes) controller.enqueue(new Uint8Array([b])) // 逐字节
+        controller.close()
+      },
+    })
+    return new Response(m.toResponsesSse(stream, 'test-model', 'resp_1'))
+      .text()
+      .then((out) => {
+        assert.ok(!out.includes('\uFFFD'), '🔴 逐字节喂入中文不得产生替换字符（U+FFFD）')
+        assert.ok(out.includes('你好世界'), '正文应完整保留')
+      })
+  })
+})
+
+test('🔴 raccoon 对话的 IAM 自愈必须有重试上限（否则无界递归）', () => {
+  // ## 真实缺陷（子代理实测：桩里 500ms 内打满 **501 次**上游调用）
+  //
+  // 原实现命中 `IAM_CONFIRM_REQUIRED` 后 `return await chat(credential, request)`
+  // —— 没有上限。若账号真处于「需人工去网页签协议」状态（服务端持续回同一码），
+  // 就是无界递归。真实环境上界由 Workers 子请求配额（50/次）兜底 ——
+  // 但那意味着一次请求把配额烧光，同一 invocation 里其它工作全失败。
+  //
+  // ⚠️ 同文件 `raccoonRequest` 那层明写「只重试**一次**」，对话这层漏了 ——
+  //    又是「同一约束只落实一半」。
+  const src = stripSrc(readFileSync('src/providers/raccoon.ts', 'utf8'))
+  assert.ok(/iamRetried/.test(src), '应有 iamRetried 标记')
+  assert.ok(/chat\(credential, request, true\)/.test(src),
+    '⚠️ 重试时必须带上「已重试」标记')
+  assert.ok(/if \(!iamRetried\)/.test(src), '🔴 重试必须受 iamRetried 约束')
+})
+
+test('🔴 主成功路径必须绑会话（否则会话粘性从未生效）', () => {
+  // ## 真实缺陷（子代理审计 + 复现）
+  //
+  // `bindSession` 此前只出现在两个**续期重试**分支里。正常请求（不发生 401 重试）
+  // 永远走不到 ⇒ `getSession` 恒空、`bindSession` 从不发生
+  // ⇒ 「同一会话优先落同一账号」从未生效，上游 prompt cache 收益为 0。
+  //
+  // ⚠️ 原有单测断言「binds >= 2」恰好被那两个重试分支满足，
+  //    分辨不出主路径缺绑定 —— 典型**假通过**。
+  const src = stripSrc(readFileSync('src/gateway/server.ts', 'utf8'))
+  const binds = (src.match(/bindSession\(/g) ?? []).length
+  assert.ok(binds >= 3, `应有至少 3 处 bindSession（主路径 + 2 个重试分支），实得 ${binds}`)
+  // ⚠️ 锚点必须是「**直接** streamResponse(upstream.body」那一处 ——
+  // `if (upstream.body === null)` 在文件里出现多次，`indexOf` 会命中
+  // 别的分支（我第一次就切错了窗口，断言红得莫名其妙）。
+  const anchor = 'response: await streamResponse(upstream.body, {'
+  const i = src.indexOf(anchor)
+  assert.ok(i > 0, '应能找到主成功路径的 streamResponse')
+  // ⚠️ 窗口要够长：这段有**很长的说明注释**（记录缺陷来由），
+  // 1400 字符切不到 `bindSession` 那一行，断言会假红。
+  // 取到下一个 `onError:` 为止更稳（onFirstChunk 与 onError 之间就是全部内容）。
+  const end = src.indexOf('onError:', i)
+  assert.ok(end > i, '主路径应有 onError 回调（用作窗口右界）')
+  const mainReturn = src.slice(i, end)
+  assert.ok(/bindSession\(/.test(mainReturn),
+    '🔴 主成功路径的 onFirstChunk 必须 bindSession')
+})
+
+test('⚠️ 鉴权失败判据只能有一份实现（两处正则分叉已修过一次）', () => {
+  // ⚠️ `index.ts` 的 `withRefreshRetry` 曾有一份**独立的**旧正则
+  //（`invalid.?token`），而 `server.ts` 早已改成能匹配 `invalid access token`
+  // 的新版。分叉后果：minimax 令牌过期时 `/v1/models` 不续期 ⇒ 该家模型整批消失。
+  //
+  // 这是「同一个 bug 只修一半」的第 3 次（前两次：clientGone、SSE 前缀解析）。
+  const idx = stripSrc(readFileSync('src/index.ts', 'utf8'))
+  assert.ok(/isAuthLikeFailure/.test(idx),
+    '🔴 index.ts 必须复用 isAuthLikeFailure，不得另写正则')
+  assert.ok(!/invalid\.\?token/.test(idx),
+    '🔴 不得保留旧的 `invalid.?token` 正则（它匹配不上 `invalid access token`）')
+})
+
+// ═══════════ 2026-11-28 黑盒排查发现的缺陷（逐条实测复现） ═══════════
+
+/** 剥注释后读源码（本项目注释会逐字引用反例）。 */
+function srcNoComments(code: string): string {
+  return code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+}
+
+test('🔴 请求体形状必须在本地校验：`null` 不得 500、缺 `model` 不得静默放行', () => {
+  // ## 黑盒排查实测（两条都是真实缺陷）
+  //
+  // ① `{"model":...}` 换成 `null` ⇒ 服务端对 `null` 解引用
+  //    `(rawBody).model`，异常穿透到边界 ⇒ **500 + 泄漏 JS 异常文案**。
+  //    而 `/v1/responses`、`/v1/messages` 收到 `null` 都正确返回 400
+  //    —— 只有 chat 路径炸，是漏了校验。
+  //
+  // ② **缺 `model` 字段** ⇒ `rawModel` 为空串 ⇒ 回落默认供应商，
+  //    请求**真的打到了上游**，返回 `200 + "model":""`，
+  //    用量还记到默认供应商账号上。OpenAI/Anthropic 规范里 `model` **必填**。
+  //
+  // ⚠️ ② 的后果不只是「状态码不对」：客户端拼错/漏字段会**消耗上游配额
+  //    并给账号记账**，正是「客户端问题熔断健康账号」的放大器。
+  const src = srcNoComments(readFileSync('src/gateway/server.ts', 'utf8'))
+  const i = src.indexOf('const rawBody: unknown = parsedBody.value')
+  assert.ok(i > 0, '应能定位到请求体解析处')
+  const block = src.slice(i, i + 2200)
+
+  assert.ok(/rawBody === null \|\| typeof rawBody !== 'object' \|\| Array\.isArray\(rawBody\)/.test(block),
+    '🔴 请求体必须做「非 null / 是对象 / 非数组」校验（否则 null 会 500 并泄漏异常）')
+  assert.ok(/jsonError\(400/.test(block), '🔴 非法请求体必须回 400 而不是 500')
+  assert.ok(/缺少必填字段 `model`/.test(block), '🔴 缺 model 必须本地 400，不能静默回落默认供应商')
+  // ⚠️⚠️ **必须断言守卫条件本身**，不能只查文案存在。
+  //
+  // 我第一版只查 `缺少必填字段 model` 这段字符串 —— 反向验证时把
+  // `if (...)` 改成 `if (false)`，测试**仍然全绿**（文案还在，只是条件失效了）。
+  // 那是典型的「断言了但没检查行为」。
+  //
+  // ⇒ 直接检查条件表达式：改成 `if (false)` 或删掉判空，这里立刻变红。
+  assert.ok(
+    /if \(typeof rawModelValue !== 'string' \|\| rawModelValue\.trim\(\) === ''\)/.test(block),
+    '🔴 model 的守卫条件必须真的存在（不能是 if(false) 之类的死分支）',
+  )
+  // ⚠️ 校验必须在 model 被使用之前
+  const modelUse = src.indexOf('const rawModel = rawModelValue')
+  const check = src.indexOf('rawBody === null || typeof rawBody')
+  assert.ok(check > 0 && check < modelUse, '⚠️ 校验必须排在 model 被使用之前')
+})
+
+test('🔴 `messages` / `max_tokens` 非法必须在本地 400，不得打上游', () => {
+  // ## 黑盒排查实测
+  //
+  // 原实现把客户端参数错**原样打上游**：
+  //   · `messages` 为空数组 / 缺失 / 传字符串 / 传 `null` ⇒ 上游 400，网关回 502；
+  //   · `max_tokens: -5` / `"abc"` ⇒ 同样 502。
+  //
+  // ⚠️ 关键：这类错误会**被记到账号头上**，客户端反复拼错 ⇒ 健康账号被连续惩罚。
+  //   客户端自己的参数错，不该消耗配额、也不该记账。
+  const src = srcNoComments(readFileSync('src/gateway/server.ts', 'utf8'))
+  const i = src.indexOf('const messagesValue = rawBodyRecord.messages')
+  assert.ok(i > 0, '应有 messages 校验')
+  const block = src.slice(i, i + 1400)
+
+  assert.ok(/Array\.isArray\(messagesValue\)/.test(block), '⚠️ messages 必须校验为数组')
+  assert.ok(/messagesValue\.length === 0/.test(block), '⚠️ 空数组必须拒')
+  assert.ok(/max_tokens` 必须是正整数/.test(block), '⚠️ max_tokens 非法必须拒')
+  // ⚠️ 拒的是客户端参数错，必须是 400 而不是 502
+  assert.ok(block.includes('invalid_request_error'), '⚠️ 客户端参数错必须回 invalid_request_error')
+})
+
+test('🔴 provider 路径的 400（参数无效）不得记成 breaker（客户端拼错模型名会熔断账号）', () => {
+  // ## 黑盒排查实测（P0-1）
+  //
+  // 对唯一 trae 账号连发 3 次「模型不存在」请求：
+  //   `fails` 0→2→3 ⇒ 触发 `breakerUntil`（熔断 30 分钟），期间所有 trae 调用 503。
+  // 而**真实原因只是客户端拼错了模型名**。
+  //
+  // ⚠️ 熔断过期后账号自动恢复，证明是**一次可复现的误熔断**，不是账号真坏了。
+  //
+  // 根因：`failureKind` 三元式「402→hard / 429→细分 / **其余一律 breaker**」
+  // ⇒ 400 参数无效也被记成 breaker。
+  //
+  // ⇒ 必须走 `classify` + `mapErrorToPunishment`：`unknown` 类**不罚号**。
+  const src = srcNoComments(readFileSync('src/gateway/server.ts', 'utf8'))
+  const i = src.indexOf('const failureKind')
+  assert.ok(i > 0, '应有 failureKind 判定')
+  const block = src.slice(Math.max(0, i - 1600), i + 900)
+
+  assert.ok(/mapErrorToPunishment\(providerKind\)/.test(block),
+    '🔴 必须用 classify + mapErrorToPunishment，不能只用裸状态码三元式')
+  assert.ok(/providerMapped\.punish === false/.test(block),
+    '🔴 不该罚号的类别（含 400 参数无效）必须直接跳过 applyFailure')
+  // 反向：写死 'breaker' 会让 400 也熔断
+  assert.ok(!/\?\s*'breaker'\s*\n\s*if \(providerMapped/.test(src.slice(i, i + 400)),
+    "🔴 兜底分支不得写死 'breaker'")
+})
+
+test('🔴 /v1/models 的每条条目都必须带 OpenAI 必填的 object / created / owned_by', () => {
+  // ## 黑盒排查实测（P1-4）
+  //
+  // 统计 `/v1/models`：`missing_object=13/15`、`missing_created=15/15`、
+  // `missing_owned_by=13/15` —— 单家条目此前只有 `...base`（`ProviderModel`，
+  // 不含这三个字段），只有聚合条目手工补了。
+  //
+  // ⚠️ 后果：客户端（Cherry Studio / Open WebUI / OpenAI SDK）按 OpenAI 规范
+  //   读 `object` / `owned_by`，缺失时**直接跳过该条目**或归属显示为空 ——
+  //   而这些条目**功能完全正常**，属「规范不合规导致的假故障」。
+  const src = srcNoComments(readFileSync('src/index.ts', 'utf8'))
+  const i = src.indexOf('data.push({')
+  assert.ok(i > 0, '应能定位到 models 的 push')
+  // 取这条 push 的整块（到下一个 `})` 收尾）
+  const block = src.slice(i, src.indexOf('})\n        }', i) + 2)
+
+  assert.ok(/object: 'model'/.test(block), '⚠️ 必须补 object:"model"')
+  assert.ok(/created: 0/.test(block), '⚠️ 必须补 created（与 gateway/models.ts 同口径，不编造时间）')
+  assert.ok(/owned_by: providerId/.test(block), '⚠️ owned_by 必须是该供应商，不能写默认供应商')
+})
+
+test('🔴 失败请求必须记入用量的 failed，否则面板的失败 KPI 是死数据', () => {
+  // ## 黑盒排查实测（P1-5）
+  //
+  // 所有 `recordUsage` 调用都硬编码 `ok: true`，而最终失败出口什么都不记。
+  // `store/usage.ts` 的 `addDim` **早已备好** `if (!r.ok) d.failed += 1`
+  // —— 代码写全了，却**没有任何调用方传 `ok: false`**。
+  //
+  // ⇒ 面板的「失败数 / 失败率 / 红色趋势柱」**永远是 0**，
+  //   用户看到「零失败」而请求一直在失败。
+  const src = srcNoComments(readFileSync('src/gateway/server.ts', 'utf8'))
+  assert.ok(/function recordFailedRequest/.test(src), '应有失败用量记录助手')
+
+  const i = src.indexOf('function recordFailedRequest')
+  const body = src.slice(i, src.indexOf('\n}\n', i) + 2)
+  assert.ok(/ok: false/.test(body), '🔴 失败记录必须 ok:false（否则 failed 恒为 0）')
+  assert.ok(/tried\.length === 0/.test(body),
+    '⚠️ 「没有可用账号」不是失败请求，不能记（否则失败率虚高）')
+
+  // 两个最终失败出口都要调用它
+  const callCount = (src.match(/recordFailedRequest\(/g) ?? []).length
+  assert.ok(callCount >= 3, `应有 ≥3 处调用（定义 + 两个失败出口），实得 ${callCount}`)
+})
+
+test('🔴 失败请求要写入日志，修复「/admin/logs 恒为空」的死视图', () => {
+  // ## 黑盒排查实测（P1-6）
+  //
+  // `appendLog()` / `readLogs()` / `clearLogs()` 与面板日志视图**早就做好**，
+  // 但**全仓库无任何调用方** ⇒ 面板日志页永远空白。
+  //
+  // ⇒ 把失败请求接上，日志里能看到「哪个模型、哪个账号、为什么失败」。
+  const src = srcNoComments(readFileSync('src/gateway/server.ts', 'utf8'))
+  const i = src.indexOf('function recordFailedRequest')
+  const body = src.slice(i, src.indexOf('\n}\n', i) + 2)
+  assert.ok(/appendLog\(/.test(body), '🔴 必须调用 appendLog（否则日志恒空）')
+  assert.ok(/type: 'request_failed'/.test(body), '⚠️ 日志应带类型标记，便于面板分类展示')
+})
+
+test('🔴 CORS 允许头必须覆盖服务端实际接受的每个头（漏了浏览器端静默失败）', () => {
+  // ## 黑盒排查实测（P1-3）
+  //
+  // 原来只写 `authorization, content-type`。而 `/v1/messages` 支持 `x-api-key`
+  // 与 `anthropic-version` —— 浏览器预检这两个头时**预检失败**，
+  // 请求根本不会发出。
+  //
+  // ⚠️ 症状是「服务端支持、但浏览器用不了」，而**用 curl 测一切正常** ——
+  //   只有浏览器里才暴露，极难归因。
+  const src = readFileSync('src/index.ts', 'utf8')
+  assert.ok(
+    /CORS_ALLOW_HEADERS\s*=\s*'authorization, content-type, x-api-key, anthropic-version'/.test(src),
+    '⚠️ allow-headers 必须与服务端接受的头逐字对应',
+  )
+})
+
+test('🔴 `/messages` 别名必须与 `/v1/messages` 同口径（认 x-api-key、有 CORS）', () => {
+  // ## 黑盒排查实测（P2-1）
+  //
+  // 同一密钥：
+  //   · 打 `/v1/messages`（走 `guardV1` → `clientKeyOf`）⇒ 200
+  //   · 打 `/messages`（走 `authorized()`，原先只认 Authorization）⇒ **401**
+  //
+  // 且 `/messages` 的 OPTIONS 预检无 CORS 头 ⇒ 浏览器直接失败。
+  //
+  // ⇒ `authorized()` 必须与 `clientKeyOf` 同口径；别名路径也要走 CORS 预检。
+  const src = readFileSync('src/index.ts', 'utf8')
+
+  const authIdx = src.indexOf('async function authorized')
+  assert.ok(authIdx > 0)
+  const authBody = src.slice(authIdx, src.indexOf('\n}\n', authIdx) + 2)
+  assert.ok(/clientKeyOf\(request\)/.test(authBody),
+    '🔴 authorized() 必须复用 clientKeyOf（认 x-api-key），否则 /messages 别名 401')
+
+  // 别名路径必须走 CORS 预检
+  assert.ok(/const isV1Api = isV1 \|\| path === '\/messages'/.test(src),
+    '⚠️ /messages 别名必须与 v1 同口径走 CORS 预检')
+})
+
+test('🔴 成长任务扫描只处理腾讯系账号（否则非 buddy 账号全报 401，属误导性输出）', () => {
+  // ## 黑盒排查实测（P2-5）
+  //
+  // `/admin/tasks/scan` 遍历**所有**账号直接调腾讯的 `listTasks`，
+  // 结果 14 个账号**全部**报 `任务列表拉取失败（auth_error）：upstream 401` ——
+  // 而其中多数账号对话完全正常。
+  //
+  // ⚠️ 这是**误导性**输出：用户看到「全部账号任务拉取失败」会以为账号全坏了，
+  //   真实原因是扫描范围错了（拿 Trae 凭据打腾讯端点）。
+  //
+  // ⇒ 判据与 `daily-all` 一致：只处理 `ENV_BOUND_PROVIDER`。
+  // ⚠️ 这条**不用** `srcNoComments`：本文件的 `/*` 与 `*/` 数量不配对
+  //（76 vs 55，多出的在字符串/正则里），朴素剥离会把整段吃掉，
+  // 导致锚点找不到、断言假红。故直接在原文上按**代码模式**断言 ——
+  // 该模式在源码里唯一且不在注释中。
+  const src = readFileSync('src/index.ts', 'utf8')
+  // scan 端点存在
+  assert.ok(/path === '\/admin\/tasks\/scan'/.test(src), '应有 scan 端点')
+  // 过滤语句必须存在（且是 `a.provider`，即 scan 里的循环变量）
+  assert.ok(
+    /if \(\(a\.provider \?\? LEGACY_PROVIDER\) !== ENV_BOUND_PROVIDER\) continue/.test(src),
+    '🔴 scan 必须按 ENV_BOUND_PROVIDER 过滤，否则非 buddy 账号全报 401',
+  )
+  // ⚠️ 判据是「这一家是不是 buddy」而不是「是不是默认供应商」——
+  // 默认值已改成 Trae，按默认值过滤会把 Trae 账号错当腾讯系。
+  assert.ok(!/if \(\(a\.provider \?\? DEFAULT_PROVIDER\) !== ENV_BOUND_PROVIDER\) continue/.test(src),
+    '⚠️ 过滤不得用 DEFAULT_PROVIDER（那是 Trae）')
+  // 过滤必须在 listTasks 调用之前：取该行位置与 scan 端点位置比较
+  const filterIdx = src.indexOf('(a.provider ?? LEGACY_PROVIDER) !== ENV_BOUND_PROVIDER) continue')
+  const scanIdx = src.indexOf("'/admin/tasks/scan'")
+  const listTasksIdx = src.indexOf('listTasks(', scanIdx)
+  assert.ok(filterIdx > scanIdx && filterIdx < listTasksIdx,
+    '⚠️ 过滤必须在调 listTasks 之前生效')
+})
+
+test('🔴 /v1/messages 的 max_tokens 必须校验为必填（Anthropic 规范）', () => {
+  // ## 黑盒排查实测（P2-7）
+  //
+  // 此前缺 `max_tokens` 被**静默省略**，上游按自己的默认上限生成。
+  // Anthropic 规范里它是**必填** —— 缺省即规范违例。
+  const src = srcNoComments(readFileSync('src/gateway/messages.ts', 'utf8'))
+  const i = src.indexOf('const maxTokens = positiveInt(body.max_tokens)')
+  assert.ok(i > 0, '应有 max_tokens 校验')
+  const block = src.slice(i, i + 400)
+  assert.ok(/throw new MessagesError\('max_tokens 必填/.test(block),
+    '🔴 缺/非法 max_tokens 必须显式 400，不能静默省略')
+})
+
+test('🔴 「上游拒了但定位不到错误帧」也要记失败用量（不罚号）', () => {
+  // ## 线上实测（2026-11-28）
+  //
+  // 我加了失败用量记账后又测了一次，发现 `total` 和 `failed` **都没变**：
+  // 因为最常见的那条失败路径 —— **非流式空响应兜底** —— 在
+  // `nonStreamingResponse` 内部**提前返回**，根本不经过我在循环末尾加的两个出口。
+  //
+  // ⚠️ 这正是「修了一半」的又一种形态：出口有**三个**（buddy 循环尾、
+  //   provider 循环尾、非流式兜底），我只堵了两个。
+  //
+  // ⇒ 兜底处必须回调 `onUnattributableFailure`，且该回调**只记账、不罚号**：
+  //   我们无法确定是账号问题还是上游抽风，误罚会让健康账号被冷却。
+  const src = srcNoComments(readFileSync('src/gateway/server.ts', 'utf8'))
+
+  // ① 兜底处要调用它
+  const i = src.indexOf('上游返回了空响应（既没有正文')
+  assert.ok(i > 0, '应有空响应兜底')
+  const block = src.slice(Math.max(0, i - 400), i + 200)
+  assert.ok(/onUnattributableFailure/.test(block),
+    '🔴 空响应兜底必须回调 onUnattributableFailure，否则这条失败路径不可见')
+
+  // ② 它是「只记账」：不能出现在 onError 里（onError 才会 applyFailure）
+  assert.ok(/onUnattributableFailure\?: \(reason: string\) => void/.test(src),
+    '⚠️ 类型上必须有这个可选回调')
+  // ③ 四个 hooks 站点都要接（两条主路径 + 两个续期重试分支）
+  const hooks = (src.match(/onUnattributableFailure: \(\) => \{/g) ?? []).length
+  assert.ok(hooks >= 4, `⚠️ 四处 streamResponse 调用点都要接，实得 ${hooks}`)
+})
+
+// ═══════════ 流空闲超时（2026-11-28 稳定性改进） ═══════════
+
+test('🔴 上游流若挂住不送数据，必须在空闲超时后失败（不能无限等待）', async () => {
+  // ## 为什么必须修
+  //
+  // 两处读取循环原先都是裸的 `await reader.read()` —— **没有任何超时**。
+  // 若上游接受了连接却再也不送数据（排队、节点卡死、连接半开），这个 await
+  // 会**永远挂着**：
+  //   · Workers 的整体墙钟没有硬上限（客户端连着就行），不会自动断；
+  //   · 客户端一直「转圈」，而**我们的日志里什么都没发生**；
+  //   · 该账号也不会被换掉（`read()` 不抛错 ⇒ 不进 catch ⇒ 不记账）。
+  //
+  // ⚠️ 注意不能用「总时长」代替：长回答可以合法跑几分钟，
+  //   但**连续 120 秒一个字节都没有**只可能是挂住（推理型首字可达 60s+，
+  //   故阈值取得比各家单请求超时 15–30s 宽松得多）。
+  const { readWithIdleTimeout, STREAM_IDLE_TIMEOUT_MS } = await import('../src/gateway/server.ts')
+
+  // ① 一个永远不送数据的流 ⇒ 必须在超时后 reject
+  const hung = new ReadableStream<Uint8Array>({ start() { /* 不 enqueue、不 close */ } })
+  const reader = hung.getReader()
+  const t0 = Date.now()
+  // ⚠️ 测试**自己**也要有硬上限：若空闲超时被改坏，直接 await 会让整个测试套件
+  // 永久挂住（我反向验证时实测到了 —— 那比「测试失败」糟得多：CI 卡死、
+  // 没有任何红点，只有超时被外部杀掉）。
+  await assert.rejects(
+    Promise.race([
+      readWithIdleTimeout(reader, 80).then(() => {
+        throw new Error('不该成功：挂住的流必须超时')
+      }),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('测试硬上限 3s 到期：空闲超时未生效')), 3000)),
+    ]),
+    /空闲超时/,
+    '⚠️ 挂住的流必须抛「空闲超时」，不能一直等',
+  )
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed >= 70 && elapsed < 2500,
+    `超时应约等于阈值（实际 ${elapsed}ms）—— 过大说明没有真正生效`)
+  try { reader.releaseLock() } catch { /* 忽略 */ }
+
+  // ② 正常流不受影响（不能误伤慢但正常的回答）
+  const ok = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(new TextEncoder().encode('data: {}\n\n')); c.close() },
+  })
+  const r2 = ok.getReader()
+  const first = await readWithIdleTimeout(r2, 200)
+  assert.equal(first.done, false, '正常流应能读到数据')
+  assert.ok(first.value.length > 0)
+  const end = await readWithIdleTimeout(r2, 200)
+  assert.equal(end.done, true, '正常流结束后应返回 done')
+  try { r2.releaseLock() } catch { /* 忽略 */ }
+
+  // ③ 默认阈值必须是 120 秒（别被悄悄改小成会误伤长回答的值）
+  assert.equal(STREAM_IDLE_TIMEOUT_MS, 120_000,
+    '⚠️ 默认空闲阈值应为 120s（小于各家首字耗时会误伤推理型模型）')
+})
+
+test('🔴 每一条上游流读取路径都必须走空闲超时（不能有裸 reader.read）', () => {
+  // ⚠️ 这是「只修一半」的高发区：全项目有 **5 处** 读上游流
+  //（chat 流式、chat 非流式聚合、messages 非流式聚合、
+  //  messages 流式帧转换、responses 非流式聚合）。
+  // 只改主路径等于没修 —— 另外三条照样会挂死。
+  const files = ['src/gateway/server.ts', 'src/gateway/messages.ts', 'src/gateway/responses.ts']
+  let total = 0
+  for (const f of files) {
+    const src = srcNoComments(readFileSync(f, 'utf8'))
+    // 统计真实的读取调用（排除注释与函数定义内部的那一处）
+    const reads = (src.match(/\b(?:await )?reader\.read\(\)/g) ?? []).length
+    const guarded = (src.match(/readWithIdleTimeout\(reader/g) ?? []).length
+    // `readWithIdleTimeout` 内部自己有一处裸 read（那是实现本体），故允许 1 处
+    const allowedBare = f.endsWith('server.ts') ? 1 : 0
+    assert.equal(
+      reads, allowedBare,
+      `${f}: 还有 ${reads} 处裸 reader.read()（应全部改为 readWithIdleTimeout）`,
+    )
+    total += guarded
+  }
+  assert.ok(total >= 5, `应至少有 5 处读取走空闲超时，实得 ${total}`)
+})
+
+// ═══════════ 超时不得蔓延到流式读取期（2026-11-28 稳定性） ═══════════
+
+test('🔴 boundedSignal：超时只覆盖「拿到响应头」，stop() 后不再切断流', async () => {
+  // ## 真实缺陷（实测复现）
+  //
+  // `AbortSignal.timeout(30_000)` 传给 `fetch` 后，计时器在 fetch 返回
+  // **之后仍然有效**；它一旦触发，**响应体的读取会一起被 abort**：
+  //
+  // ```
+  // $ node  # 本地起一个每 800ms 送一个 chunk、共 3 个的慢服务
+  // fetch 已返回 status 200        ← 响应头已拿到
+  // 结果: 被切断 (TimeoutError: The operation was aborted due to timeout)
+  // ```
+  //
+  // ⇒ 把「30 秒」当**整个请求**上限时，所有长于 30 秒的回答都被截断。
+  //   推理型模型（qoder / gemini / trae 等）先输出思考、正文常在之后才开始，
+  //   症状就是「只有思考、没有正文」或直接中断。
+  //
+  // 正确分工：**拿到响应头之前**由 boundedSignal 兜底；
+  //           **流式读取期**由网关的空闲超时兜底（`STREAM_IDLE_TIMEOUT_MS`）。
+  const { boundedSignal } = await import('../src/upstream/bounded.ts')
+
+  // ① 超时前拿到响应：stop() 之后信号**不应**再 abort
+  {
+    const b = boundedSignal(undefined, 60)
+    assert.equal(b.signal.aborted, false, '刚创建时不应已 abort')
+    b.stop()   // 模拟「已拿到响应头」
+    await new Promise((r) => setTimeout(r, 120))
+    assert.equal(b.signal.aborted, false,
+      '🔴 stop() 之后不得再 abort —— 否则流式读取期会被切断（长回答被截断）')
+  }
+
+  // ② 没拿到响应（不 stop）：到点必须 abort
+  {
+    const b = boundedSignal(undefined, 60)
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(b.signal.aborted, true,
+      '⚠️ 超时前未 stop 必须 abort —— 否则「请求发出即挂住」又变成无界')
+  }
+
+  // ③ 客户端取消必须仍然有效（stop 只清本地计时器，不能吞掉客户端信号）
+  {
+    const client = new AbortController()
+    const b = boundedSignal(client.signal, 10_000)
+    b.stop()
+    assert.equal(b.signal.aborted, false)
+    client.abort()
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(b.signal.aborted, true,
+      '🔴 客户端取消必须仍然中断流（stop() 不得把它一起废掉）')
+  }
+})
+
+test('🔴 带流式响应的推理路径不得裸用 AbortSignal.timeout', () => {
+  // ⚠️ 为修这个缺陷全项目排查过一遍：**只有 gemini 与 qoder** 的流式推理
+  // 路径带超时（其余家的 `chat` 只用 `request.signal`）。
+  // 两处都必须改成 boundedSignal + stop()。
+  const g = srcNoComments(readFileSync('src/providers/gemini.ts', 'utf8'))
+  assert.ok(/boundedSignal\(request\.signal, GEMINI_REQUEST_TIMEOUT_MS\)/.test(g),
+    '⚠️ gemini 推理应使用 boundedSignal')
+  assert.ok(/bounded\.stop\(\)/.test(g),
+    '🔴 gemini 拿到响应头后必须 stop()，否则 120s 后切断长回答')
+
+  const q = srcNoComments(readFileSync('src/providers/qoder.ts', 'utf8'))
+  assert.ok(/boundedSignal\(request\.signal, INFER_TIMEOUT_MS\)/.test(q),
+    '⚠️ qoder 推理应使用 boundedSignal')
+  assert.ok(/bounded\.stop\(\)/.test(q),
+    '🔴 qoder 拿到响应头后必须 stop()，否则 30s 后切断长回答')
+})

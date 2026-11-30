@@ -55,6 +55,7 @@
  *   说明缺什么，而不是返回 `alreadyDone:true`（见 {@link checkin}）。
  */
 
+import { boundedSignal } from '../upstream/bounded.js'
 import { ProviderError } from './types.js'
 import type {
   ChatRequest,
@@ -449,9 +450,22 @@ export function buildQoderHistory(
     const toolCallId = typeof message.tool_call_id === 'string' ? message.tool_call_id : undefined
     const isEmpty = parts === undefined ? content.length === 0 : parts.length === 0
     if (isEmpty && toolCalls === undefined && toolCallId === undefined) continue
+    // ## ⚠️ **system 消息也必须洗**（真实漏洞，2026-11-28）
+    //
+    // 上方的 `systemText` 只覆盖「顶层 `system` 字段」这一个入口，而
+    // OpenAI 兼容客户端（含 DSH）经常把系统提示词作为 `messages` 里的
+    // **一条 `role:'system'` 消息**下发 —— 那条会走这里进 history，
+    // 完全绕过改写 ⇒ 队列陷阱照样命中。
+    //
+    // ⚠️ 这正是本项目反复出现的「同一个问题有两个入口、只堵了一个」。
+    // 实测确认：我只改 `systemText` 后，用 messages 携带 DSH 开场白的请求
+    // 仍然挂满 90 秒（正常应在 2 秒内回 `code=112`）。
+    const finalContent = message.role === 'system' && typeof content === 'string'
+      ? defuseQoderQueueTraps(content)
+      : content
     history.push({
       role: message.role,
-      content,
+      content: finalContent,
       ...(toolCalls === undefined ? {} : { tool_calls: toolCalls }),
       ...(toolCallId === undefined ? {} : { tool_call_id: toolCallId }),
     })
@@ -606,6 +620,51 @@ export const QODER_BILLING_CODES: readonly string[] = ['110', '112']
  * ⚠️ **判据别用它** —— 用 {@link QODER_BILLING_CODES}，否则又回到「只认一个码」。
  */
 export const QODER_BILLING_CODE = '110'
+
+/**
+ * 把 system 文本里会触发 Qoder「永久排队」的 agent 自我介绍改写掉。
+ *
+ * ## 🔴 为什么必须改写（上游行为，2026-11-28 核实）
+ *
+ * Qoder（尤其 CN）会把 **system prompt 里含特定 agent 自我介绍**的请求
+ * 放进一个**永不推进的队列**：`10605`、前面没有别的请求、只回 keepalive，
+ * 直到客户端放弃。
+ *
+ * 两条实测触发条件（均来自上游 issue 的逐字 bisect，不是推测）：
+ *
+ * 1. **整句** `You are an AI agent powered by DeepSeek Harness.` ——
+ *    ⚠️ 而这**正是 DSH 的系统提示词开头**（`dsh-system-prompt` 的
+ *    `includeHarnessIdentity`，order −1000）⇒ 我们经本服务调 Qoder 时
+ *    **必然命中**。把 `powered by` 前加一个逗号就立刻正常；
+ * 2. `You are <某个别的 agent 名>, a/an/the/...`（逗号后接描述）——
+ *    `You are ZCode, an interactive agent` 这类。改成两句
+ *    （`You are X. You are ...`）即可。
+ *
+ * ## 只改 system，**不动用户消息**
+ *
+ * 用户自己的提问必须原样送达 —— 那是他要对模型说的话。
+ * 这里只调整**我们代为转发的系统提示词**的措辞，语义不变。
+ *
+ * ⚠️ 匹配是**区分大小写**、且要求整句形态（上游 bisect 明确记录了
+ * 「工具、体积、max_completion_tokens、会话头都不影响，差异就在那 48 个字符」）。
+ * 故这里用保守的整句替换，不做泛化。
+ */
+export function defuseQoderQueueTraps(systemText: string): string {
+  if (systemText === '') return systemText
+  let out = systemText
+  // ① `You are <X> powered by/运行于 …` ⇒ 在连接词前加逗号
+  out = out.replace(
+    /(\bYou are (?:an?|the)\s[^\n.,]{0,60}?\b(?:agent|assistant))\s+(powered by|running on|running in|built on|based on)\b/gi,
+    '$1, $2',
+  )
+  // ② `You are <Name>, a/an/the/based/...` ⇒ 拆成两句
+  //    ⚠️ 排除 Qoder 自己的名字：上游对它们不过滤，改写反而多一次未知风险。
+  out = out.replace(
+    /\bYou are ((?!(?:Qoder|Lingma|QwenWork)\b)[A-Z][\w.+-]*(?:[ \t][A-Z][\w.+-]*){0,2}),[ \t]*(?=(?:an?|the|based|built|powered|running|made)\b)/g,
+    'You are $1. You are ',
+  )
+  return out
+}
 
 /**
  * 从一段错误文本/对象里解析「排队」信息。
@@ -896,7 +955,12 @@ async function postQoderInfer(
   /** 最后一条 user 消息即本轮提问（其余作为历史）。 */
   const lastUser = [...messages].reverse().find((m) => m.role === 'user')
   const userText = qoderContentText(lastUser?.content)
-  const systemText = qoderContentText(lastUser === undefined ? '' : body.system ?? body.system_prompt)
+  // ⚠️ 必须**改写**再发：原样的 agent 自我介绍会让 Qoder 把请求放进
+  // 永不推进的队列（`10605`），而 DSH 的系统提示词开头正好命中 ——
+  // 见 `defuseQoderQueueTraps` 的说明（含上游 bisect 依据）。
+  const systemText = defuseQoderQueueTraps(
+    qoderContentText(lastUser === undefined ? '' : body.system ?? body.system_prompt),
+  )
 
   const model = product.fallbackModels.find((m) => m.id === request.model)
   const maxTokens = typeof body.max_tokens === 'number' && Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0
@@ -938,17 +1002,34 @@ async function postQoderInfer(
   // ⚠️ `prepared.headers` **必须原样透传**：其中的 `Authorization` 是 WASM 生成的
   // `Bearer COSY.<载荷>.<签名>`。用普通 `Bearer <token>` 覆盖会导致
   // `403 Signature invalid`（参考实现 `src/qoder-wasm.ts:649-655`）。
-  return await fetch(prepared.url, {
-    method: 'POST',
-    headers: prepared.headers,
-    body: prepared.body,
-    // ⚠️ **必须带超时** —— 只透传 `request.signal` 等于「永不超时」，
-    // 一次挂住就会让上层所有预算（排队总预算等）失效。
-    // 两者用 `any` 组合：客户端取消与超时都要生效。
-    signal: request.signal.aborted
-      ? request.signal
-      : AbortSignal.any([request.signal, AbortSignal.timeout(INFER_TIMEOUT_MS)]),
-  })
+  // ## 🔴 超时只覆盖「拿到响应头」，**不能在流式读取期继续生效**
+  //
+  // 原先写的是 `AbortSignal.any([request.signal, AbortSignal.timeout(30s)])`
+  // —— 而 `AbortSignal.timeout` 的计时器在 `fetch` 返回之后**仍然有效**，
+  // 它一旦触发会连**响应体读取一起 abort**（实测：fetch 先返回 200，
+  // 随后读 body 抛 `TimeoutError`）⇒ 所有长于 30 秒的回答被截断。
+  //
+  // ⚠️ qoder 的回答尤其容易超 30 秒：它在 `reasoning_content` 里先输出思考，
+  // 正文往往在 30 秒之后才开始 ⇒ 症状是「只有思考、没有正文」或直接中断。
+  //
+  // ⇒ 改用 `boundedSignal`：拿到响应头后立刻 `stop()`，流不再受此超时约束；
+  //   「流式读取期挂住」交给网关的空闲超时（`STREAM_IDLE_TIMEOUT_MS`）。
+  //
+  // ⚠️ 保留原「已取消就直接透传」的短路：`request.signal.aborted` 时
+  // 不必再建控制器（那会多一个悬空计时器）。
+  if (request.signal.aborted) return await fetch(prepared.url, { method: 'POST', headers: prepared.headers, body: prepared.body, signal: request.signal })
+  const bounded = boundedSignal(request.signal, INFER_TIMEOUT_MS)
+  try {
+    return await fetch(prepared.url, {
+      method: 'POST',
+      headers: prepared.headers,
+      body: prepared.body,
+      signal: bounded.signal,
+    })
+  } finally {
+    // ⚠️ 成功与失败都要停表，否则已失败的请求还会在 30s 后触发一次 abort。
+    bounded.stop()
+  }
 }
 
 /** 发起对话（返回**已转成 OpenAI SSE** 的响应）。 */

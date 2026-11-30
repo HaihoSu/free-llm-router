@@ -26,7 +26,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { splitModelName } from '../src/providers/types.ts'
 
-import { CSP, panelAsset, securityHeaders } from '../src/panel/index.ts'
+import { CSP, CSP_LOGIN, panelAsset, securityHeaders } from '../src/panel/index.ts'
 
 // ─────────────────────── CSP 纪律 ───────────────────────
 
@@ -1904,8 +1904,11 @@ test('⚠️ /favicon.ico 必须显式处理（否则每次访问多一条 401�
   const src = readFileSync('src/index.ts', 'utf8')
   assert.ok(/path === '\/favicon\.ico'/.test(src), '应显式处理 /favicon.ico')
   const i = src.indexOf("path === '/favicon.ico'")
-  const block = src.slice(i, i + 200)
-  assert.ok(/204/.test(block), '应返回 204 No Content')
+  const block = src.slice(i, i + 700)
+  // 🔴 2026-11-27 更正：**不能**再返回 204 —— 见下方专门的图标测试
+  assert.ok(!/status:\s*204/.test(block),
+    '🔴 不得返回 204：浏览器会认定「本站图标为空」并无视 <link rel="icon">')
+  assert.ok(/FAVICON_SVG/.test(block), '⚠️ 应返回真图标内容')
   // ⚠️ 必须在**鉴权之前**：否则又变回 401（这正是要修的东西）
   const authIdx = src.indexOf('if (!(await authorized(request, env)))')
   assert.ok(authIdx > 0 && i < authIdx, '⚠️ favicon 处理必须在鉴权之前')
@@ -1975,12 +1978,19 @@ test('🔴 /v1/* 必须支持 CORS 预检（浏览器调用方否则完全用不
 
   // ① 必须有 CORS 头构造
   assert.ok(/function withCors/.test(src), '应有 withCors 助手')
+  // ⚠️ 允许头列表抽成了 `CORS_ALLOW_HEADERS` 常量（必须与服务端实际接受的头
+  // 逐字对应），故断言要**两处都查**：常量本身，以及 withCors 是否引用它。
+  assert.ok(/CORS_ALLOW_HEADERS\s*=\s*'authorization, content-type, x-api-key, anthropic-version'/.test(src),
+    '⚠️ allow-headers 必须含 authorization（漏掉会导致浏览器不发密钥）')
   const i = src.indexOf('function withCors')
   const block = src.slice(i, i + 1200)
   assert.ok(/access-control-allow-origin/.test(block), '应有 allow-origin')
-  // ⚠️ Authorization 必须在允许列表里，否则浏览器不会把密钥发出去
-  assert.ok(/allow-headers'[^)]*authorization/i.test(block) || /authorization/i.test(block),
-    '⚠️ allow-headers 必须含 authorization')
+  assert.ok(/CORS_ALLOW_HEADERS/.test(block),
+    '⚠️ withCors 必须引用 CORS_ALLOW_HEADERS（不能另写一份列表，会分叉）')
+  // ⚠️ 黑盒排查实测：漏掉 x-api-key / anthropic-version 会让
+  // 浏览器端 Anthropic 调用**预检失败**（服务端支持、但浏览器用不了）
+  assert.ok(/x-api-key/.test(src), '⚠️ allow-headers 必须含 x-api-key（Anthropic 客户端用的头）')
+  assert.ok(/anthropic-version/.test(src), '⚠️ allow-headers 必须含 anthropic-version')
 
   // ② 预检必须在**鉴权之前**处理：预检请求不带 Authorization（浏览器规定），
   // 落到鉴权分支就只会拿到 401，真正的请求永远发不出去。
@@ -2219,4 +2229,176 @@ test('⚠️ 顶栏图标按钮缩小但触控区不得低于 34px', () => {
   assert.ok(w >= 34, `⚠️ 触控区不得低于 34px（实际 ${w}px，再小就点不中）`)
   const html = panelAsset('/panel/')?.body ?? ''
   assert.ok(!/width="16"/.test(html), '图标 SVG 也应缩小（16 → 14）')
+})
+
+// ─────────────── 粘贴凭据的 placeholder 必须与解析字段一致 ───────────────
+
+test('🔴 粘贴凭据示例必须与**该供应商实际解析的字段**一致（PR #1 的真实缺陷）', () => {
+  // 用户报：在面板按 placeholder 粘贴 `{"accessToken":"...","uid":"..."}` 添加
+  // OpenCode，弹窗提示「导入成功」，但后台账号列表**不新增**。
+  //
+  // 根因：`opencode` 的 `parseCredential` **只认** `api_key` / `apiKey` / `key`
+  // （且**刻意不收** `accessToken` —— 那是 WorkBuddy 的字段，收下会把别家凭据抢走），
+  // 而 placeholder 恒写通用形态 ⇒ 照着提示粘贴必然解析出空凭据。
+  //
+  // ⚠️ 这类缺陷**文案与代码各改一处不算修好**：将来新增一家不支持通用形态的
+  // 供应商时会**再犯一次**。故这里锁两件事：
+  //   1. opencode 的示例确实是 `api_key` 形态；
+  //   2. 示例来自**表驱动**（不再是一串 if），使新增家必须显式登记。
+  //
+  // ⚠️ 断言前先剥注释：本仓库注释习惯逐字引用反例，不剥会产生假失败。
+  const js = stripJsComments(panelAsset('/panel/app.js')?.body ?? '')
+
+  assert.ok(/IMPORT_PLACEHOLDER\s*=\s*\{/.test(js),
+    '⚠️ 示例必须来自表驱动的 IMPORT_PLACEHOLDER（否则新增供应商时又会漏改）')
+  assert.ok(/opencode:\s*'\{[^']*"api_key"/.test(js),
+    '⚠️ opencode 的示例必须含 `api_key` 字段（它不认 `accessToken`）')
+  assert.ok(/ta\.placeholder\s*=\s*IMPORT_PLACEHOLDER\[modalProviderId\]/.test(js),
+    '⚠️ placeholder 必须按当前供应商查表，而不是写死通用形态')
+})
+
+test('🔴 opencode 的 placeholder 示例必须能被它自己的 parseCredential 解析', async () => {
+  // ⚠️ 上一条只证明「文案里有 api_key」，不能证明**它就是对的**。
+  // 这条直接把示例串喂给真实解析器 —— 文案与解析器脱节时立刻失败。
+  const js = panelAsset('/panel/app.js')?.body ?? ''
+  const m = /opencode:\s*'(\{[^']*\})'/.exec(js)
+  assert.ok(m, '应能从表里取出 opencode 的示例串')
+  const oc = await import('../src/providers/opencode.ts')
+  const cred = oc.parseCredential(JSON.parse(m[1]))
+  assert.equal(cred.provider, 'opencode')
+  assert.ok(cred.accessToken.length > 0, '⚠️ 示例必须解析出非空凭据（否则导入「成功」但无账号）')
+})
+
+// ─────────────── 模型开关不得整页重绘（用户报「关很多模型特别慢」） ───────────────
+
+test('🔴 模型开关必须就地更新，不得重新拉取整个列表', () => {
+  // 用户原话：「在每个供应商的模型管理页面关闭或打开模型的时候能不能不要刷新，
+  // 不然关很多模型的时候特别慢」。
+  //
+  // 原实现每切一个模型就调 `loadModalModels()` —— 那是**整页重建**：
+  //   ① 一次 `/admin/providers/models` 往返（要逐账号打上游，实测数秒）；
+  //   ② `clear(box)` 销毁全部 DOM；
+  //   ③ **滚动位置丢失** —— 关到第 20 个时视图跳回顶部，得重新往下找。
+  //
+  // 而切换一个开关根本不需要重新知道「有哪些模型」：我们早就有了。
+  //
+  // ⚠️ 这条按源码断言，因为它的价值在**性能**上，而性能没法在单测里计时；
+  //    但「有没有再发那次多余请求」是确定的，抓这个即可。
+  const js = stripJsComments(panelAsset('/panel/app.js')?.body ?? '')
+
+  // ① 单个开关：取出它**整段** onclick（到下一个 `}` 边界为止）再断言。
+  //
+  // ⚠️⚠️ 这里踩过一次：我最初用 `slice(toggleIdx, indexOf('refreshModelCountHint()'))`
+  // 取窗口，结果**测试假通过** —— 把修复改回 `loadModalModels()` 后它依然绿。
+  // 原因是 `slice` 的终点用的是「函数名首次出现」，而注释里已引用过它；
+  // 剥注释后窗口仍然跨到了**相邻代码**，于是真正被检查的那段根本没包住缺陷。
+  //
+  // ⇒ 窗口必须按**语句块边界**取：从调用点向后找到 `\n    }` 收尾。
+  // ## ⚠️ 断言窗口怎么取才可靠（我在这上面栽了三次）
+  //
+  // 试过并被否掉的三种切法，**都会造成假通过**：
+  // ① `slice(i, indexOf('函数名'))` —— 终点靠名字定位，注释里也出现该名字时窗口错位；
+  // ② `indexOf('\n    }', i)` —— 写死缩进，两处调用点缩进不同（6/4），
+  //    批量那段因此**根本没进窗口**（等于没检查）；
+  // ③ 从调用点做大括号配平 —— 调用点在 `api('/path', { … })` 的**实参**里，
+  //    配平到 `})` 就归零了，`bulk` 函数体后半截（正是 `applyAllSwitchVisuals` 所在处）
+  //    仍然在窗口外。
+  //
+  // ⇒ 最终改成**按语义边界**：`renderModalModels` 里从「工具条」到「逐个渲染行」
+  //    之间的整段就是这两个开关的全部逻辑。取这一整段，既不依赖缩进也不依赖配平。
+  const startMarker = "'/admin/providers/models/toggle'"
+  const bulkMarker = "'/admin/providers/models/bulk'"
+  const toggleIdx = js.indexOf(startMarker)
+  const bulkIdx = js.indexOf(bulkMarker)
+  assert.ok(toggleIdx > 0, `应有模型开关调用（${startMarker}）`)
+  assert.ok(bulkIdx > 0, `应有批量开关调用（${bulkMarker}）`)
+
+  // 单个开关：从调用点向后 1600 字符已足够包住整个 onclick（含失败回滚分支）。
+  // ⚠️ 用「足够长的固定窗口」是安全的，因为这里的判据是 `!includes`：
+  //    窗口过大只会让断言**更严格**，不会放过缺陷。
+  const toggleBlock = js.slice(toggleIdx, toggleIdx + 1600)
+  assert.ok(!/loadModalModels\(\)/.test(toggleBlock),
+    '⚠️ 切换单个模型后不得调 loadModalModels()（那会整页重建 + 丢滚动位置）')
+  assert.ok(/applySwitchVisual\(/.test(toggleBlock),
+    '⚠️ 单个开关必须就地更新视觉（applySwitchVisual）')
+
+  // ② 批量开关同理
+  const bulkBlock = js.slice(bulkIdx, bulkIdx + 1200)
+  assert.ok(!/loadModalModels\(\)/.test(bulkBlock),
+    '⚠️ 批量切换后不得调 loadModalModels()')
+  assert.ok(/applyAllSwitchVisuals\(\)/.test(bulkBlock),
+    '⚠️ 批量切换必须就地刷新所有开关')
+
+  // ③ 必须**就地**改类名（否则不重载就完全看不到变化）
+  assert.ok(/applySwitchVisual\s*=\s*\(btn, disabled\)/.test(js),
+    '⚠️ 必须有集中的开关视觉更新函数（单点开关、批量、回滚三条路径共用）')
+  assert.ok(/applyAllSwitchVisuals\s*=\s*\(\)/.test(js),
+    '⚠️ 批量切换后必须就地刷新所有开关')
+})
+
+test('🔴 开关请求失败必须**回滚视觉**，不能留下「界面关了、服务端没关」', () => {
+  // ⚠️ 比卡顿更糟的是**状态撕裂**：弹窗报失败、但按钮已经翻成「已关闭」。
+  // 用户会以为关掉了，实际客户端仍能调 —— 这类不一致极难自查
+  //（因为界面上看起来一切正常）。
+  const js = stripJsComments(panelAsset('/panel/app.js')?.body ?? '')
+
+  const toggleIdx = js.indexOf("'/admin/providers/models/toggle'")
+  const block = js.slice(toggleIdx, js.indexOf('refreshModelCountHint()', toggleIdx))
+  // 失败分支里必须同时回滚**数据**与**视觉**
+  assert.ok(/if\s*\(!r\.ok\)/.test(block), '应有失败分支')
+  const failBranch = block.slice(block.indexOf('if (!r.ok)'))
+  assert.ok(/m\.disabled\s*=\s*before/.test(failBranch),
+    '⚠️ 失败时必须把 m.disabled 回滚到请求前的值')
+  assert.ok(/applySwitchVisual\(sw,\s*before\)/.test(failBranch),
+    '⚠️ 失败时必须同时回滚按钮视觉（只回滚数据会留下界面欺骗）')
+})
+
+
+// ─────────────── 站点图标（借鉴下游 WebUI） ───────────────
+
+
+
+// ─────────────── 站点图标（/favicon.ico 曾让 <link> 完全失效） ───────────────
+
+test('🔴 图标：两个页面都有 <link>，且与 FAVICON_DATA_URI 逐字一致', async () => {
+  // ## 用户报障（2026-11-27）：「浏览器上网站还是没显示图标」
+  //
+  // 我在 HTML 里加了 `<link rel="icon" ...>`，CSP 也放行了 `img-src data:`，
+  // curl 抓 HTML 能看到该标签 —— 但**浏览器里就是不显示**。
+  //
+  // 🔴 真因：`/favicon.ico` 这一路由原先显式返回 **204 No Content**。
+  // 浏览器对每个页面都会**额外**请求 `/favicon.ico`（即使写了 `<link>`），
+  // 拿到 204 就认定「本站图标是空的」，于是**无视** HTML 里的 `<link>`。
+  //
+  // ⚠️ 这个坑用 curl 抓 HTML 完全看不出来 —— 决定权在浏览器那次额外请求上。
+  //   所以必须有断言，否则下次有人「优化」成 204 又会静默坏掉。
+  const { FAVICON_DATA_URI } = await import('../src/panel/index.ts')
+
+  for (const p of ['/panel/', '/login']) {
+    const html = panelAsset(p)?.body ?? ''
+    assert.ok(html.includes('rel="icon"'), `⚠️ ${p} 必须有 favicon`)
+    // ⚠️ Base64 而非百分号编码：后者遇空格/单引号会被部分浏览器截断
+    assert.ok(html.includes('data:image/svg+xml;base64,'),
+      `⚠️ ${p} 的图标应为 Base64 内联 SVG`)
+    assert.ok(html.includes(FAVICON_DATA_URI),
+      `⚠️ ${p} 的 href 必须与 FAVICON_DATA_URI 逐字一致（两处各写一份必然漂移）`)
+  }
+
+  // 常量本身必须能还原成合法 SVG（防止手改 Base64 改坏）
+  const svg = Buffer.from(FAVICON_DATA_URI.split(',')[1], 'base64').toString('utf8')
+  assert.ok(svg.startsWith('<svg') && svg.endsWith('</svg>'), '图标 Base64 应能还原成 SVG')
+  assert.ok(svg.includes('#0071E3'), '图标应带品牌色')
+
+  // /favicon.ico 必须返回 200 + SVG 类型
+  const idxSrc = readFileSync('src/index.ts', 'utf8')
+  const i = idxSrc.indexOf("path === '/favicon.ico'")
+  const block = idxSrc.slice(i, i + 700)
+  assert.ok(/status:\s*200/.test(block), '⚠️ /favicon.ico 应返回 200')
+  assert.ok(/image\/svg\+xml/.test(block), '⚠️ content-type 应为 image/svg+xml')
+
+  // CSP：`img-src` 必须允许 `data:`，否则图标**静默失效**
+  //（浏览器不报错，控制台只有一条 CSP 违规，用户只看到「没图标」）。
+  for (const csp of [CSP, CSP_LOGIN]) {
+    assert.ok(/img-src[^;]*\bdata:/.test(csp), '⚠️ CSP 的 img-src 必须允许 data:')
+  }
 })
