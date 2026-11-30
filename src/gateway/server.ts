@@ -430,7 +430,20 @@ function recordFailedRequest(
   tried: readonly string[],
   at: number,
   errorKind?: string,
+  /**
+   * 失败明细（可选）：写进**日志条目**，让面板能直接看到「为什么失败」。
+   *
+   * 📌 合并上游时的取舍：上游只记 `kind`，而本仓库早先的 `appendLog` 还带
+   * `status` / `message` / `attempts`。两者本来是同一件事的两套实现 ——
+   * 合并后曾**同时**调用，导致每次失败写**两条**日志。这里把本仓库多出来的
+   * 字段并入上游这一条，调用点只保留一个。
+   *
+   * ⚠️ 不参与用量记账（`UsageRecord` 没有这些字段），只管日志可读性。
+   */
+  detail?: { status?: number; message?: string },
 ): void {
+  // ⚠️ 「没有可用账号」不是一次失败请求（见上方说明）——
+  // 不记用量，也**不记日志**：那条错误是配置/选号问题，不是上游返回的失败。
   if (tried.length === 0) return
   const record: UsageRecord = {
     at,
@@ -466,6 +479,10 @@ function recordFailedRequest(
       tried: tried.slice(),
       model,
       ...(errorKind === undefined ? {} : { kind: errorKind }),
+      // 明细字段：面板日志页据此显示 HTTP 状态与原文（截断 500 字，与日志环口径一致）
+      ...(detail?.status === undefined ? {} : { status: detail.status }),
+      ...(detail?.message === undefined ? {} : { message: detail.message.slice(0, 500) }),
+      attempts: tried.length,
     })
     .catch((error: unknown) => {
       console.error('[log] 写入失败日志失败：', error instanceof Error ? error.message : String(error))
@@ -953,29 +970,14 @@ export async function handleChatCompletions(
 
   // 所有轮转都失败
   //
-  // ⚠️ **两件事都要做，且是两件不同的事**（合并上游时曾在此处冲突，别二选一）：
-  //   ① `recordFailedRequest` —— 记**用量**（面板的失败数 / 失败率），
-  //      不记的话那两列恒为 0，用户看到「零失败」而请求一直在失败；
-  //   ② `appendLog` —— 记**文本日志**（面板「日志」页），
-  //      在这之前客户端的报错只有它自己看得到，用户问「去哪看报错」时无处可查。
-  // 前者是聚合计数，后者是 200 条环形明细，互不替代。
-  recordFailedRequest(pool, ctx, model, tried, Date.now(), lastError?.kind)
-  //
-  // ⚠️ 只记失败，不记成功：日志环只有 200 条，成功请求会把它们冲掉。
-  const logged = pool
-    .appendLog({
-      at: Date.now(),
-      ok: false,
-      provider: providerId,
-      model,
-      status: lastError?.status ?? 502,
-      errorKind: lastError?.kind ?? 'upstream_error',
-      message: (lastError === undefined ? '所有账号均失败' : lastError.message).slice(0, 500),
-      attempts: tried.length,
-    })
-    .catch(() => {})
-  if (ctx !== undefined) ctx.waitUntil(logged)
-  else void logged
+  // ⚠️ **一次失败只写一条账、一条日志**：本仓库早先自己写 `appendLog`，
+  // 上游在 `recordFailedRequest` 里也写 —— 合并时两套并存会让每次失败
+  // 落**两条**日志（面板看起来像重试了两次）。现统一走上游这一个出口，
+  // 把本仓库多出来的 `status` / `message` / `attempts` 作为 `detail` 传进去。
+  recordFailedRequest(pool, ctx, model, tried, Date.now(), lastError?.kind ?? 'upstream_error', {
+    status: lastError?.status ?? 502,
+    message: lastError === undefined ? '所有账号均失败' : lastError.message,
+  })
 
   return {
     response: jsonError(
