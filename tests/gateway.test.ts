@@ -2483,8 +2483,9 @@ test('🔴 每一条上游流读取路径都必须走空闲超时（不能有裸
     // 统计真实的读取调用（排除注释与函数定义内部的那一处）
     const reads = (src.match(/\b(?:await )?reader\.read\(\)/g) ?? []).length
     const guarded = (src.match(/readWithIdleTimeout\(reader/g) ?? []).length
-    // `readWithIdleTimeout` 内部自己有一处裸 read（那是实现本体），故允许 1 处
-    const allowedBare = f.endsWith('server.ts') ? 1 : 0
+    // `readWithIdleTimeout` 实现本体现在有两条分支：共享 watchdog（长流走这条）
+    // 与一次性 timer（其它调用点兼容），各有一处裸 read ⇒ server.ts 允许 2 处。
+    const allowedBare = f.endsWith('server.ts') ? 2 : 0
     assert.equal(
       reads, allowedBare,
       `${f}: 还有 ${reads} 处裸 reader.read()（应全部改为 readWithIdleTimeout）`,
@@ -2637,4 +2638,44 @@ test('🔴 流中途报错：先吐出缓冲区里已生成的正文，再发错
   assert.ok(text.indexOf('前半段') < text.indexOf('data: {"error"'),
     '⚠️ 错误帧必须在已生成正文之后')
   assert.ok(text.trimEnd().endsWith('[DONE]'), '⚠️ 错误后仍要收尾 [DONE]')
+})
+
+test('🔴 共享空闲看门狗：每块不能重建 timer，但空闲判定要照常生效', async () => {
+  // 背景：长流式回答每块都 setTimeout/clearTimeout，实测比裸 await 慢 10 倍，
+  // 是 1102 的第二个 CPU 大头。改成整条流共用一个 watchdog 后，
+  // 「有数据时重置空闲计时、断流后照样超时」这两条语义不能丢。
+  const { IdleWatchdog, readWithIdleTimeout } = await import('../src/gateway/server.ts')
+  const enc = new TextEncoder()
+  let sent = false
+  const upstream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent) return // 之后不再给数据 ⇒ 应触发空闲超时
+      sent = true
+      controller.enqueue(enc.encode('data: x\n\n'))
+    },
+  })
+  const reader = upstream.getReader()
+  const watchdog = new IdleWatchdog(120)
+  try {
+    const first = await readWithIdleTimeout(reader, 120, watchdog)
+    assert.equal(first.done, false, '第一块必须正常读到')
+    await assert.rejects(
+      readWithIdleTimeout(reader, 120, watchdog),
+      /空闲超时/,
+      '停止供数后必须按最后一块的时间判空闲，而不是提前超时',
+    )
+  } finally {
+    watchdog.close()
+    reader.releaseLock()
+  }
+})
+
+test('⚠️ watchdog.close() 后不得再抛出空闲超时（流结束时清 timer）', async () => {
+  const { IdleWatchdog } = await import('../src/gateway/server.ts')
+  const w = new IdleWatchdog(40)
+  w.noteActivity()
+  w.close()
+  await new Promise((r) => setTimeout(r, 90))
+  // 没抛未捕获 rejection 即通过（Node 的 unhandled rejection 会让测试失败）
+  assert.ok(true)
 })

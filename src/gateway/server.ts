@@ -79,7 +79,66 @@ import type { UsageRecord } from '../store/usage.js'
 export const STREAM_IDLE_TIMEOUT_MS = 120_000
 
 /**
+ * **一条流共用一个**空闲看门狗（2026-12-10 CPU 优化的第二个大头）。
+ *
+ * ## 🔴 旧实现的坑：`readWithIdleTimeout` 每读一块都 `setTimeout` + `clearTimeout`
+ *
+ * 实测本机 2 万块：带 timer 的 `Promise.race` **34ms**，裸 `await` 只要 **3ms**
+ * —— 10 倍差。Workers 里更贵，而 283KB 的流式回答能有几千上万块，
+ * 这就是批量 enqueue 之后单个请求仍在 **112ms** CPU 的剩余大头。
+ *
+ * ## 新做法：一个 timer + 每块只记一个时间戳
+ *
+ * timer 只在「检查点」醒来（间隔 = idleMs）；醒来时若距最后一次数据仍超过
+ * idleMs 才判定超时，否则按剩余时间重新挂起。活跃流上**几乎不会醒**，
+ * 每块只做一次 `Date.now()` 赋值。
+ *
+ * ⚠️ 仍然用 `Promise.race` 而不是 `AbortSignal`：`reader.read()` 不接受 signal，
+ * 取消 reader 会连带毁掉整条流（这里只想**判定**超时，由上层决定怎么收尾）。
+ */
+export class IdleWatchdog {
+  readonly promise: Promise<never>
+  private lastAt = Date.now()
+  private timer: ReturnType<typeof setTimeout> | undefined
+  private closed = false
+  private rejectIdle: (reason: Error) => void = () => {}
+
+  constructor(
+    private readonly idleMs: number = STREAM_IDLE_TIMEOUT_MS,
+    private readonly describe: (ms: number) => string = (ms) =>
+      `上游流空闲超时：${Math.round(ms / 1000)} 秒内没有任何数据（连接疑似卡死）`,
+  ) {
+    this.promise = new Promise<never>((_, reject) => { this.rejectIdle = reject })
+    this.arm(this.idleMs)
+  }
+
+  /** 收到一块数据：只更新时间戳，不碰 timer（这才是省 CPU 的关键）。 */
+  noteActivity(): void {
+    this.lastAt = Date.now()
+  }
+
+  /** 流结束（正常或异常）时必须调用，否则 timer 会残留到 isolate 回收。 */
+  close(): void {
+    this.closed = true
+    if (this.timer !== undefined) clearTimeout(this.timer)
+    this.timer = undefined
+  }
+
+  private arm(ms: number): void {
+    if (this.closed) return
+    this.timer = setTimeout(() => {
+      const elapsed = Date.now() - this.lastAt
+      if (elapsed >= this.idleMs) this.rejectIdle(new Error(this.describe(this.idleMs)))
+      else this.arm(this.idleMs - elapsed)
+    }, ms)
+  }
+}
+
+/**
  * 读一次流，但**带空闲超时**。
+ *
+ * 传 `watchdog` 时（流式网关的出口循环）复用整条流唯一的看门狗；
+ * 不传时走旧的一次性 timer，保持其它调用点与测试的行为不变。
  *
  * @throws 超时时抛 `Error`（消息含「空闲超时」），由调用方的 catch 按
  *         「上游失败」处置 —— 与真正的网络中断走同一条路，从而能记账、能换号。
@@ -87,9 +146,15 @@ export const STREAM_IDLE_TIMEOUT_MS = 120_000
 export async function readWithIdleTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   idleMs: number = STREAM_IDLE_TIMEOUT_MS,
+  watchdog?: IdleWatchdog,
 ): Promise<ReadableStreamReadResult<Uint8Array>> {
-  // ⚠️ 用 Promise.race 而不是 `AbortSignal`：`reader.read()` **不接受** signal，
-  // 取消 reader 会连带毁掉整个流（而这里只想**判定超时**、由上层决定怎么收尾）。
+  // ⚠️ `reader.read()` 不接受 signal，故用 Promise.race；但 timer 本身只在
+  // 「一次性」路径才每块创建 —— 长流必须传共享 watchdog。
+  if (watchdog !== undefined) {
+    const result = await Promise.race([reader.read(), watchdog.promise])
+    watchdog.noteActivity()
+    return result
+  }
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
@@ -1052,6 +1117,8 @@ export function streamResponse(
       // 就要 7.4ms，而 Free 计划只有 10ms/次调用）⇒ 长回答会被切断。
       // 详见 `createFrameTranslator` 的说明。
       const translator = createFrameTranslator()
+      // ⚠️ 整条流共用一个空闲看门狗（而不是每一块都建 timer，见 IdleWatchdog 注释）
+      const watchdog = new IdleWatchdog(STREAM_IDLE_TIMEOUT_MS)
       const streamStartedAt = Date.now()
       // 从流里抓 usage（末帧带 include_usage=true 时会有）
       let usage: { input: number; output: number } | undefined
@@ -1088,7 +1155,7 @@ export function streamResponse(
 
       try {
         for (;;) {
-          const { done, value } = await readWithIdleTimeout(reader)
+          const { done, value } = await readWithIdleTimeout(reader, STREAM_IDLE_TIMEOUT_MS, watchdog)
           if (done) break
           // ⚠️ `{stream:true}` 必需：多字节字符可能跨 chunk，否则解码出乱码
           buffer += decoder.decode(value, { stream: true })
@@ -1197,6 +1264,7 @@ export function streamResponse(
           // 忽略
         }
         flush()
+        watchdog.close()
         controller.close()
       }
     },
