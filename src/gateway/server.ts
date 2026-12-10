@@ -994,7 +994,7 @@ export async function handleChatCompletions(
  * ⚠️ **绝不缓冲**：不 `await response.text()`，否则 Free 计划的 10ms CPU
  * 会在长回答上超限，且客户端失去逐字输出。
  */
-function streamResponse(
+export function streamResponse(
   upstreamBody: ReadableStream<Uint8Array>,
   hooks: {
     onFirstChunk: () => void
@@ -1056,6 +1056,36 @@ function streamResponse(
       // 从流里抓 usage（末帧带 include_usage=true 时会有）
       let usage: { input: number; output: number } | undefined
 
+      // ⚠️ **批量 enqueue**（2026-12-10 线上 Error 1102 的修复）：
+      //
+      // 原先**每一帧**都 `controller.enqueue(encoder.encode(...))` —— 实测一个
+      // 600 字的流式回答就要 ~130ms CPU，而非流式只要 ~30ms，Free 计划上限
+      // 只有 **10ms/次调用**。差出来的大头就是成千上万次 enqueue/encode 调用。
+      //
+      // SSE 本身是 newline-delimited：**把若干帧拼进一个 chunk 完全合法**，
+      // 客户端（DSH / SillyTavern / OpenAI SDK）照常逐帧解析。
+      // 攒到 4KiB 再发：长回答从 ~N 次 enqueue 降到 ~N/40 次，
+      // 首字延迟几乎不变（短回答仍会在流结束时立刻 flush 出去）。
+      //
+      // ⚠️ `[DONE]` / 错误帧**强制立即 flush** —— 结束信号和错误不能卡在缓冲区里。
+      const BATCH_BYTES = 4096
+      // ⚠️ **必须带时间兜底**：只按 4KiB 攒的话，慢模型（~20 字/秒）要攒好几秒
+      // 才够 4KiB，客户端就看不到逐字输出了。200ms 是「看着仍然实时、
+      // 但快流里仍能一次攒下几十帧」的折中。
+      const FLUSH_MS = 200
+      let pending = ''
+      let lastFlushAt = Date.now()
+      const flush = (): void => {
+        if (pending === '') return
+        controller.enqueue(encoder.encode(pending))
+        pending = ''
+        lastFlushAt = Date.now()
+      }
+      const emit = (text: string, force = false): void => {
+        pending += text
+        if (force || pending.length >= BATCH_BYTES || Date.now() - lastFlushAt >= FLUSH_MS) flush()
+      }
+
       try {
         for (;;) {
           const { done, value } = await readWithIdleTimeout(reader)
@@ -1071,7 +1101,7 @@ function streamResponse(
 
             if (frame.kind === 'done') {
               sawDone = true
-              controller.enqueue(encoder.encode(doneFrame()))
+              emit(doneFrame(), true)
             } else if (frame.kind === 'chunk' && frame.data !== undefined) {
               if (!notified) {
                 notified = true
@@ -1083,7 +1113,7 @@ function streamResponse(
                 const errMsg = tryDetectError(frame.data)
                 if (errMsg !== undefined) {
                   hooks.onError(errMsg)
-                  controller.enqueue(encoder.encode(errorFrame(errMsg)))
+                  emit(errorFrame(errMsg), true)
                   nl = buffer.indexOf('\n')
                   continue
                 }
@@ -1101,10 +1131,10 @@ function streamResponse(
                   // usage 解析失败不影响转发
                 }
               }
-              controller.enqueue(encoder.encode(translator.translate(frame.data)))
+              emit(translator.translate(frame.data))
             } else if (frame.kind === 'error') {
               // ⚠️ 非预期形状必须让客户端看到（不静默丢）
-              controller.enqueue(encoder.encode(errorFrame(frame.error ?? '非预期帧')))
+              emit(errorFrame(frame.error ?? '非预期帧'), true)
             }
             nl = buffer.indexOf('\n')
           }
@@ -1114,9 +1144,11 @@ function streamResponse(
         if (!sawChunk && !sawDone) {
           const msg = '上游流在产生任何内容前结束（疑似被截断）'
           hooks.onError(msg)
-          controller.enqueue(encoder.encode(errorFrame(msg)))
+          emit(errorFrame(msg), true)
         }
-        if (!sawDone) controller.enqueue(encoder.encode(doneFrame()))
+        if (!sawDone) emit(doneFrame(), true)
+        // 兜底：不足 4KiB 的短回答在这里一次性吐出去。
+        flush()
         // ⚠️ **诊断日志**（排查「长回答突然停止」用）：
         // 记录本次流**为什么结束**、收了多少帧、用了多久。
         // 之前只靠外部 curl 观察，无法区分「Worker 掐断」与「客户端断开」，
@@ -1153,14 +1185,18 @@ function streamResponse(
           hooks.onError(msg)
         }
         hooks.onFinish?.(undefined)
-        controller.enqueue(encoder.encode(errorFrame(msg)))
-        controller.enqueue(encoder.encode(doneFrame()))
+        // ⚠️ 先把缓冲区里**已经收到的正文**吐出去，再发错误帧 ——
+        // 否则客户端会丢掉出错前生成的内容（批量化引入的顺序陷阱）。
+        flush()
+        emit(errorFrame(msg), true)
+        emit(doneFrame(), true)
       } finally {
         try {
           reader.releaseLock()
         } catch {
           // 忽略
         }
+        flush()
         controller.close()
       }
     },

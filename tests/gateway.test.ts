@@ -57,7 +57,7 @@ import {
 import { ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, aggregateSse, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame, mayHaveUsage, needsNormalize, normalizeFrame, normalizeToolCalls, parseSseLine, sseHeaders, translateFrame } from '../src/gateway/stream.ts'
 import { parseRetryAfterMs } from '../src/gateway/http.ts'
 import { extractModels } from '../src/gateway/models.ts'
-import { clientStatusFor, isAuthLikeFailure, mapErrorToPunishment, parseBusinessCode, parseResetAt, punishmentForStreamError, refineModelScoped } from '../src/gateway/server.ts'
+import { clientStatusFor, isAuthLikeFailure, mapErrorToPunishment, parseBusinessCode, parseResetAt, punishmentForStreamError, refineModelScoped, streamResponse } from '../src/gateway/server.ts'
 
 // ─────────────────────── max_completion_tokens 翻译 ───────────────────────
 
@@ -2562,4 +2562,79 @@ test('🔴 带流式响应的推理路径不得裸用 AbortSignal.timeout', () =
     '⚠️ qoder 推理应使用 boundedSignal')
   assert.ok(/bounded\.stop\(\)/.test(q),
     '🔴 qoder 拿到响应头后必须 stop()，否则 30s 后切断长回答')
+})
+
+// ─────────────────────── 流式批量 enqueue（Error 1102） ───────────────────────
+
+test('🔴 流式出口必须批量 enqueue：N 帧不能变成 N 次 chunk', async () => {
+  // 2026-12-10 线上 Error 1102：DSH 的长流式回答实测 129.7ms CPU，
+  // 而同样长度的非流式只要 30.5ms —— Free 计划上限是 10ms/次调用。
+  // 差出来的大头就是逐帧 enqueue/encode。SSE 是 newline-delimited，
+  // 把多帧拼进一个 chunk 对客户端完全等价，所以这里按 4KiB 批量下发。
+  const enc = new TextEncoder()
+  const frame = (i: number) =>
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: `字${i}` } }] })}\n\n`
+  const frames = Array.from({ length: 200 }, (_, i) => frame(i))
+  const upstream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(enc.encode(frames.join('')))
+      controller.close()
+    },
+  })
+  const res = await streamResponse(upstream, { onFirstChunk() {}, onError() {} })
+  const reader = res.body!.getReader()
+  const pieces: Uint8Array[] = []
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    pieces.push(value)
+  }
+  const text = pieces.map((p) => new TextDecoder().decode(p)).join('')
+
+  assert.ok(pieces.length < 20,
+    `⚠️ 200 帧应压成 <20 个 chunk（实际 ${pieces.length}），否则 Free 10ms 必爆`)
+  assert.equal(text, frames.join('') + doneFrame(),
+    '⚠️ 批量后每一帧的内容与顺序都不能丢，[DONE] 仍必须是最后一帧')
+})
+
+test('⚠️ 短回答也要 flush：不足 4KiB 不能卡在缓冲区里', async () => {
+  const enc = new TextEncoder()
+  const one = 'data: {"choices":[{"delta":{"content":"pong"}}]}\n\n'
+  const upstream = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(enc.encode(one)); controller.close() },
+  })
+  const res = await streamResponse(upstream, { onFirstChunk() {}, onError() {} })
+  const text = await new Response(res.body).text()
+  assert.equal(text, one + doneFrame())
+})
+
+test('🔴 流中途报错：先吐出缓冲区里已生成的正文，再发错误帧', async () => {
+  const enc = new TextEncoder()
+  const one = 'data: {"choices":[{"delta":{"content":"前半段"}}]}\n\n'
+  let errored = false
+  // ⚠️ 不能用 `start()` 里 enqueue 紧接着 `controller.error()` ——
+  // ReadableStream 规范会直接丢弃队列里的 chunk（Node 实测如此），
+  // 那样连「已生成的正文」都到不了网关，测的就不是缓冲顺序而是上游行为了。
+  // 用 `pull()` 第二次调用时抛错：第一帧先被正常消费，第二拍才断。
+  let sent = false
+  const upstream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (!sent) {
+        sent = true
+        controller.enqueue(enc.encode(one))
+        return
+      }
+      throw new Error('上游断了')
+    },
+  })
+  const res = await streamResponse(upstream, {
+    onFirstChunk() {},
+    onError() { errored = true },
+  })
+  const text = await new Response(res.body).text()
+  assert.ok(errored, '⚠️ 非客户端断开必须记失败')
+  assert.ok(text.indexOf('前半段') >= 0, '🔴 不能因为批量缓冲就丢掉已生成的内容')
+  assert.ok(text.indexOf('前半段') < text.indexOf('data: {"error"'),
+    '⚠️ 错误帧必须在已生成正文之后')
+  assert.ok(text.trimEnd().endsWith('[DONE]'), '⚠️ 错误后仍要收尾 [DONE]')
 })
